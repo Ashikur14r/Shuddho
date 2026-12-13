@@ -173,3 +173,10 @@ def test_proactive_fixture_digest_binds_reviewed_schedule_and_revision():
     new = adapters.proactive(**CASE, **second)
     assert old["passed"] and new["passed"]
     assert old["fixture_sha256"] != new["fixture_sha256"]
+
+
+@pytest.mark.parametrize("artifact_count", [0, 3, 5, None])
+def test_proactive_rejects_completed_run_without_exact_private_artifact_bundle(artifact_count):
+    args = proactive_inputs()
+    args["runs"][0]["tool_results"][0]["summary"] = {"artifact_count": artifact_count}
+    assert not adapters.proactive(**CASE, **args)["passed"]

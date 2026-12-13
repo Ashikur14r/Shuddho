@@ -2042,3 +2042,20 @@ class FlyPatchReview(Base):
         ForeignKeyConstraint(["project_id", "owner_id"], ["cw_projects.id", "cw_projects.owner_id"]),
         Index("cw_fly_patch_reviews_owner_project", "owner_id", "project_id", "decision"),
     )
+
+
+class EvolutionExperiment(Base):
+    """One owner-scoped, reviewed development failure and its bounded alternatives."""
+    __tablename__ = "cw_evolution_experiments"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    owner_id: Mapped[str] = mapped_column(ForeignKey("cw_accounts.id", ondelete="CASCADE"))
+    event_digest: Mapped[str] = mapped_column(String(64))
+    contract: Mapped[dict[str, Any]] = mapped_column(JSON)
+    candidates: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
+    state: Mapped[str] = mapped_column(String(30), default="baseline_captured")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    __table_args__ = (
+        UniqueConstraint("owner_id", "event_digest", name="uq_cw_evolution_owner_event"),
+        CheckConstraint("state IN ('baseline_captured','candidate_generated','cancelled')",
+                        name="ck_cw_evolution_state"),
+    )
