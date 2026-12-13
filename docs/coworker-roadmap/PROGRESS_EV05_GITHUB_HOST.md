@@ -46,3 +46,11 @@ Keep the host disabled and revert this change. The optional candidate fields
 use the existing JSON record and require no DDL. Keep historical evidence and
 outstanding publication claims for reconciliation. Treat an already created
 draft as a separate human review decision.
+
+## Retry continuity
+
+After the same-candidate retest was added, a restart could cycle the same
+patch through repair and testing repeatedly. The intake now reads the sealed
+candidate history under the existing lock. One retest and its idempotent replay
+are allowed. Further repair cycles on that candidate fail before mutation.
+A changed patch still requires a distinct candidate under the original budget.
