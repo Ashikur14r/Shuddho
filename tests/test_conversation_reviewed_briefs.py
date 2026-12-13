@@ -1037,3 +1037,41 @@ def test_model_invented_message_id_fails_without_admission(container):
     with dispatch.sessions() as db:
         assert db.scalar(select(func.count()).select_from(AgentRun)) == 0
         assert db.scalar(select(func.count()).select_from(AgentOutbox)) == 0
+
+
+def test_answer_reference_is_scoped_bounded_and_never_authorizes_work(container):
+    owner, conversation, messages, service, _ = setup(container, "turn-reference")
+    first = append(messages, owner, conversation, "Summarize the notes", "first-message")
+    second = append(messages, owner, conversation, "Use that format", "second-message")
+    calls = []
+
+    class Planner:
+        async def propose_task_brief(self, history, source_ids):
+            calls.append(history)
+            return TaskBriefSuggestion(state="ready", brief=brief()), 10
+
+    service.model = Planner()
+
+    def propose(reference):
+        return asyncio.run(service.propose(
+            owner, conversation["id"], second["id"], expected_sequence=2, reference_message_id=reference,
+        ))
+
+    for missing in (first["id"], str(uuid4())):
+        assert propose(missing)["state"] == "needs_input"
+    assert not calls
+    with service.sessions.begin() as db:
+        row = db.get(ConversationMessage, first["id"])
+        row.assistant_reply = {"state": "completed", "text": "Private excerpt", "sources": [{"source_id": "src-1"}]}
+    preview = propose(first["id"])
+    assert preview["state"] == "ready"
+    assert calls[0][0]["referenced_answer"] is True and "Private excerpt" not in json.dumps(calls)
+    assert preview["brief"]["relevant_message_ids"] == [first["id"], second["id"]]
+    with service.sessions() as db:
+        assert not db.scalar(select(func.count()).select_from(AgentRun))
+    for i in range(12):
+        second = append(messages, owner, conversation, "More context", f"context-{i}")
+    response = asyncio.run(service.propose(
+        owner, conversation["id"], second["id"], expected_sequence=14, reference_message_id=first["id"],
+    ))
+    assert response["state"] == "needs_input" and len(calls) == 1

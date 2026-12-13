@@ -559,6 +559,10 @@ export type TaskBrief = {
   objective: string; constraints: string[]; deliverables: string[];
   source_ids: string[]; output_language: string;
   relevant_message_ids?: string[] | null;
+  interaction_language?: string | null;
+  source_languages?: string[] | null;
+  timezone?: string | null;
+  deliverable_languages?: Record<string, string> | null;
 };
 export type TaskBriefPreview = {
   state: "ready" | "needs_input"; brief: TaskBrief | null;
@@ -613,7 +617,7 @@ export class CoworkerClient {
     return (await this.response(path, options)).json() as Promise<T>;
   }
   runtimeManifest(signal?: AbortSignal) {
-    return this.json<{ capabilities: { conversation_replies?: boolean; grounded_conversation_replies?: boolean; projects?: boolean; fly_github?: boolean } }>("/api/v1/runtime-manifest", { signal });
+    return this.json<{ capabilities: { agent_runtime?: boolean; runtime_v3?: boolean; conversation_replies?: boolean; grounded_conversation_replies?: boolean; projects?: boolean; fly_github?: boolean } }>("/api/v1/runtime-manifest", { signal });
   }
   async replyToConversationMessageStream(
     id: string, messageId: string, sequence: number,
@@ -900,19 +904,20 @@ export class CoworkerClient {
       body: JSON.stringify({ text, client_request_key: key, selected_resource_ids: selectedResourceIds }),
     });
   }
-  proposeConversationTaskBrief(id: string, messageId: string, sequence: number, projectId?: string | null) {
+  proposeConversationTaskBrief(id: string, messageId: string, sequence: number, projectId?: string | null, signal?: AbortSignal, referenceMessageId?: string) {
     return this.json<TaskBriefPreview>(
       "/api/v1/conversations/" + identifier(id) + "/messages/" + identifier(messageId) + "/task-brief/propose", {
-        method: "POST", headers: { "Content-Type": "application/json" },
+        signal, method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ expected_sequence: sequence,
+          ...(referenceMessageId ? { reference_message_id: identifier(referenceMessageId) } : {}),
           ...(projectId ? { project_id: identifier(projectId) } : {}) }),
       });
   }
   previewConversationTaskBrief(id: string, messageId: string, sequence: number, brief: TaskBrief,
-                               projectId?: string | null, memoryPins?: MemoryPin[]) {
+                               projectId?: string | null, memoryPins?: MemoryPin[], signal?: AbortSignal) {
     return this.json<TaskBriefPreview>(
       "/api/v1/conversations/" + identifier(id) + "/messages/" + identifier(messageId) + "/task-brief/preview", {
-        method: "POST", headers: { "Content-Type": "application/json" },
+        signal, method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ expected_sequence: sequence, brief,
           ...(projectId ? { project_id: identifier(projectId) } : {}),
           ...(memoryPins !== undefined ? { memory_pins: memoryPins } : {}) }),

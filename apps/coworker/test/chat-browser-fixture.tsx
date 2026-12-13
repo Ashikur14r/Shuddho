@@ -2,12 +2,14 @@
 import React from "react";
 import { createRoot } from "react-dom/client";
 import CoworkerWorkspace from "../../web-editor/src/coworker/CoworkerWorkspace";
-import ThemeToggle from "../../web-editor/src/components/ThemeToggle";
+
 import { initializeRukhTheme } from "../../web-editor/src/lib/theme";
 import type { CoworkerClient, ConversationMessageRecord, ConversationRecord } from "../../web-editor/src/coworker/client";
 import "@rukh/design-system/tokens.css";
 import "../../web-editor/src/coworker/workspace.css";
+import "../../web-editor/src/coworker/coworker-entry.css";
 import "../src/styles.css";
+import "../../web-editor/src/coworker/approved-design.css";
 const conversations: ConversationRecord[] = [];
 const messages: ConversationMessageRecord[] = [];
 const client = {
@@ -38,6 +40,5 @@ const client = {
 };
 initializeRukhTheme();
 createRoot(document.getElementById("root")!).render(<div className="rukh-coworker-app">
-  <header className="rukh-productbar"><a className="rukh-product-brand" href="#"><span className="rukh-brand-mark">r</span><span><strong>Rukh AI</strong><small>AI Coworker</small></span></a><nav className="rukh-product-switcher" aria-label="Workspace navigation"><a className="rukh-product-switch rukh-product-switch--home" href="/workspaces">All workspaces</a><a className="rukh-product-switch" href="/editor">Web Editor</a><ThemeToggle /></nav></header>
   <CoworkerWorkspace client={client as unknown as CoworkerClient} email="preview@example.test" signOut={async () => undefined} />
 </div>);

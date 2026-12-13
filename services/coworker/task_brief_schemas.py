@@ -127,12 +127,16 @@ class TaskBriefSuggestion(BaseModel):
             raise ValueError("Ambiguous suggestion requires a question")
         return self
 
-class TaskBriefProposeRequest(BaseModel):
+class _BriefRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     expected_sequence: int = Field(ge=1, strict=True)
     project_id: UUID | None = None
 
-class TaskBriefPreviewRequest(TaskBriefProposeRequest, TaskBriefMemorySelection):
+class TaskBriefProposeRequest(_BriefRequest):
+    reference_message_id: UUID | None = None
+
+
+class TaskBriefPreviewRequest(_BriefRequest, TaskBriefMemorySelection):
     brief: TaskBrief
 
 def canonical_brief_data(brief: TaskBrief) -> dict:

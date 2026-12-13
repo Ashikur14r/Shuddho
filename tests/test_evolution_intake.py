@@ -8,14 +8,15 @@ pytest.importorskip("sqlalchemy")
 from sqlalchemy import func, select
 from services.coworker.database import session_factory
 from services.coworker.errors import CoworkerError
-from services.coworker.models import Account, Base
+from services.coworker.models import Account
 
 
 @pytest.fixture
 def sessions(tmp_path):
-    from services.coworker.models import EvolutionExperiment
+    from services.coworker.evolution_intake import EvolutionExperiment
     factory = session_factory(f"sqlite:///{tmp_path / 'evolution.sqlite3'}")
-    Base.metadata.create_all(factory.kw["bind"], tables=[Account.__table__, EvolutionExperiment.__table__])
+    Account.__table__.create(factory.kw["bind"])
+    EvolutionExperiment.__table__.create(factory.kw["bind"])
     with factory.begin() as db:
         db.add_all([Account(id=name, issuer="test", subject=name) for name in ("alice", "bob")])
     yield factory
@@ -59,7 +60,7 @@ def test_approved_failure_reloads_and_duplicate_events_share_one_experiment(sess
 
 def test_invalid_or_unapproved_evidence_is_never_persisted(sessions):
     from services.coworker.evolution_intake import EvolutionIntake, approval_digest
-    from services.coworker.models import EvolutionExperiment
+    from services.coworker.evolution_intake import EvolutionExperiment
     repo = service(sessions)
     with pytest.raises(CoworkerError):
         repo.intake("alice", event(), approved_digest=approval_digest("bob", event()))
