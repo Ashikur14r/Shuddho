@@ -53,6 +53,7 @@ _NEXT = {
     "generated": {"coding"},
     "coding": {"testing"},
     "testing": {"repairing", "evaluation_pending"},
+    "repairing": {"testing"},
     "evaluation_pending": {"evaluation_passed", "evaluation_rejected"},
     "evaluation_passed": {"review_pending"},
     "review_pending": {"review_rejected", "pr_ready"},
