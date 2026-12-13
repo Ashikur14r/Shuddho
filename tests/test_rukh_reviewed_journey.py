@@ -10,6 +10,8 @@ import asyncio
 import hashlib
 import io
 import json
+import multiprocessing
+import os
 from dataclasses import replace
 
 import pytest
@@ -24,11 +26,13 @@ from sqlalchemy import func, select
 from test_coworker import account, container, signed_client
 from services.coworker.agent_runtime import AgentRuntime
 from services.coworker.agent_schemas import AgentV3Decision
+from services.coworker.container import Container
 from services.coworker.drafting import DeepSeekDraftModel, DraftResult
 from services.coworker.exports import validate_day6_exports
-from services.coworker.models import AgentOutbox, AgentRun, Artifact, ModelAttempt, Task, ToolReceipt
+from services.coworker.models import AgentOutbox, AgentRun, Artifact, ExternalAction, ModelAttempt, Task, ToolReceipt
 from services.coworker.runner import DocumentRunner
-from services.coworker.schemas import DraftPackage
+from services.coworker.schemas import DocumentPackage, DraftPackage, EmailPackage
+from services.coworker.task_brief_schemas import TaskBrief, TaskBriefSuggestion
 
 
 def _json(response, status=200):
@@ -347,3 +351,189 @@ def test_reviewed_source_to_native_result_and_same_conversation_return(
     assert messages[0]["resource_links"] == [{"resource_type": "agent_run", "resource_id": run_id}]
     assert client.get(f'/api/v1/documents/{edited["id"]}/content', headers=foreign).status_code == 404
     assert _counts(container) == before_counts
+
+
+FACTS = {
+    "bn": "Nadia Rahman প্রকল্পের জন্য ৪৮,৫০০ টাকা অনুমোদন করেছেন। সময়সীমা ১৭ ডিসেম্বর ২০২৬।",
+    "en": "Nadia Rahman approved BDT 48,500. The deadline is 17 December 2026.",
+    "ar": "وافقت Nadia Rahman على مبلغ ٤٨٬٥٠٠ تاكا بنغلاديشي. الموعد النهائي هو ١٧ ديسمبر ٢٠٢٦.",
+}
+REPORT, EMAIL = "Meeting decision report", "Unsent team email"
+
+
+class ControlledDraft:
+    def __init__(self, settings):
+        self.settings = settings
+
+    def messages(self, task, sources):
+        assert FACTS["en"] in str(sources)
+        assert task["reviewed_brief"]["deliverable_languages"][task["instruction"]] == task["output_language"]
+        return DeepSeekDraftModel(self.settings, skill_id=task["skill_id"]).messages(task, sources)
+
+    async def generate(self, messages, output_language, source_ids):
+        assert FACTS["en"] in json.dumps(messages, ensure_ascii=False)
+        assert source_ids
+        if output_language == "bn":
+            draft = DocumentPackage(output_language="bn", document={
+                "title": "সভার সিদ্ধান্ত", "summary": FACTS["bn"], "sections": [
+                    {"heading": "সময়সীমা", "paragraphs": [FACTS["bn"]], "source_ids": sorted(source_ids)}],
+            })
+        else:
+            draft = EmailPackage(output_language=output_language, source_ids=sorted(source_ids),
+                                 email={"subject": "Team update" if output_language == "en" else "تحديث الفريق",
+                                        "body": FACTS[output_language]})
+        return DraftResult(draft, 120, 1)
+
+
+class ControlledPlanner:
+    def __init__(self, brief):
+        self.brief = brief
+
+    async def propose_task_brief(self, history, source_ids):
+        assert set(map(str, self.brief.source_ids)) <= set(source_ids)
+        return TaskBriefSuggestion(state="ready", brief=self.brief), 30
+
+    async def decide(self, goal, tools, observations, *, remaining_budget, dependencies):
+        assert dependencies["reviewed_brief"]["deliverables"] == self.brief.deliverables
+        if len(observations) == len(self.brief.deliverables):
+            decision = AgentV3Decision(decision="complete")
+        else:
+            name = self.brief.deliverables[len(observations)]
+            tool = "document.create" if name == REPORT else "email.draft"
+            assert tool in tools
+            decision = AgentV3Decision(decision="next_step", tool=tool, objective=name)
+        return decision, 30, 1, {"model": "controlled", "prompt_sha256": "a" * 64, "tool_schema_sha256": "b" * 64}
+
+
+def _exit_after_first_write(settings, run_id):
+    """Simulate loss of a separate local worker, bypassing in-process cleanup."""
+    child = Container.create(settings)
+    put = child.storage.put
+
+    def interrupt(key, body, mime):
+        put(key, body, mime)
+        if "/outputs/" in key:
+            os._exit(73)
+
+    child.storage.put = interrupt
+    worker = AgentRuntime(child, DocumentRunner(child, ControlledDraft(settings)))
+    asyncio.run(worker.execute_step(run_id, 1))
+
+
+def test_signed_chat_work_recovery_grounded_followup_and_arabic_revision(container, signed_client):
+    settings = replace(container.settings, conversations_enabled=True, conversation_replies_enabled=True,
+                       deepseek_api_key="test-only", agent_runtime_enabled=True, agent_runtime_v3_enabled=True,
+                       intelligent_planner_enabled=True, work_services_enabled=True, context_retrieval_enabled=True,
+                       agent_memory_enabled=True)
+    settings.validate()
+    for service in (container, container.agent, container.repository, container.conversations, container.context,
+                    container.conversation_replies, container.conversation_replies.grounding, container.memory,
+                    container.conversation_task_briefs, container.conversation_dispatch):
+        service.settings = settings
+    account(container)
+    client, headers = signed_client
+    auth, other = headers(), headers("other")
+    notes = _upload(client, auth, "notes.txt", FACTS["en"].encode())
+    thread = _json(client.post("/api/v1/conversations", headers={**auth, "Idempotency-Key": "meetings-unified"},
+                               json={"title": "সভার সিদ্ধান্ত"}), 201)
+    path = "/api/v1/conversations/" + thread["id"] + "/messages"
+
+    def send(instruction, source, key):
+        message = _json(client.post(path, headers=auth, json={"text": instruction, "client_request_key": key,
+                        "selected_resource_ids": [source]}), 201)
+        return path + "/" + message["id"], message["sequence"]
+
+    def chat(instruction, source, key, expected, answer):
+        before = _counts(container)
+        url, sequence = send(instruction, source, key)
+        calls = []
+
+        async def generate(history):
+            calls.append(history)
+            assert expected in str(history)
+            return answer + " [[src-1]]"
+
+        container.conversation_replies.model.generate = generate
+        for _ in range(2):
+            reply = _json(client.post(url + "/reply", headers=auth, json={"expected_sequence": sequence}))
+            assert reply["state"] == "completed" and answer in reply["text"]
+            assert reply["sources"][0]["source_id"] == "src-1"
+        assert len(calls) == 1 and _counts(container) == before
+        return url.rsplit("/", 1)[1]
+
+    first = chat("আজকের মিটিংয়ে কী সিদ্ধান্ত হয়েছে?", notes["version_id"], "meeting-chat",
+                 "48,500", FACTS["bn"])
+
+    def work(instruction, key, languages, reference=None):
+        url, sequence = send(instruction, notes["version_id"], key)
+        brief = TaskBrief(objective=instruction, deliverables=list(languages), source_ids=[notes["version_id"]],
+                          constraints=["Draft only. Do not send."], interaction_language="bn", source_languages=["en"],
+                          deliverable_languages=languages, timezone="Asia/Dhaka")
+        planner = ControlledPlanner(brief)
+        container.conversation_task_briefs.model = planner
+        proposal = _json(client.post(url + "/task-brief/propose", headers=auth, json={
+            "expected_sequence": sequence, **({"reference_message_id": reference} if reference else {})}))
+        reviewed = proposal["brief"]
+        assert reviewed["deliverable_languages"] == languages
+        preview = _json(client.post(url + "/task-brief/preview", headers=auth, json={
+            "brief": reviewed, "expected_sequence": sequence, "memory_pins": []}))
+        assert preview["canonical_digest"] != proposal["canonical_digest"]
+        data = {"reviewed_brief": reviewed, "expected_sequence": sequence, "memory_pins": [],
+                "expected_digest": preview["canonical_digest"]}
+        run_id = _json(client.post(url + "/dispatch", headers=auth, json=data), 202)["run_id"]
+        assert _json(client.post(url + "/dispatch", headers=auth, json=data))["run_id"] == run_id
+        assert client.post(url + "/dispatch", headers=other, json=data).status_code == 404
+        runtime = AgentRuntime(container, DocumentRunner(container, ControlledDraft(settings)), planner=planner)
+        for ordinal in range(1, len(languages) + 1):
+            assert asyncio.run(runtime.decide_v3(run_id, activity_key=f"{key}/{ordinal}"))["ordinal"] == ordinal
+            if ordinal == 1 and REPORT in languages:
+                child = multiprocessing.get_context("spawn").Process(target=_exit_after_first_write, args=(settings, run_id))
+                child.start()
+                child.join(timeout=60)
+                if child.is_alive():
+                    child.kill()
+                    child.join()
+                assert child.exitcode == 73
+                assert _counts(container)["Artifact"] == 0
+                assert len(list(settings.local_storage_path.glob("*/outputs/*/*/*"))) == 1
+                runtime = AgentRuntime(container, DocumentRunner(container, ControlledDraft(settings)), planner=planner)
+            for _ in range(2):
+                assert asyncio.run(runtime.execute_step(run_id, ordinal)) == {"status": "completed"}
+        assert asyncio.run(runtime.decide_v3(run_id, activity_key=key + "/complete")) == {"decision": "complete"}
+        runtime.complete(run_id)
+        saved = _json(client.get(path, headers=auth))["items"][-1]
+        assert [link["resource_id"] for link in saved["resource_links"] if link["resource_type"] == "agent_run"] == [run_id]
+        run = _json(client.get("/api/v1/agent-runs/" + run_id, headers=auth))
+        assert run["state"] == "completed" and len(run["tool_results"]) == len(languages)
+        files = {}
+        for receipt in run["tool_results"]:
+            assert receipt["invocation_id"] in run["evidence"]["verified_invocation_ids"]
+            assert receipt["resource_type"] == "task" and receipt["status"] == "completed"
+            task = _json(client.get("/api/v1/tasks/" + receipt["resource_id"], headers=auth))
+            artifacts = task["artifacts"]
+            assert len(artifacts) == len({item["filename"] for item in artifacts}) == 4
+            text, = [item for item in artifacts if item["filename"].endswith(".txt")]
+            files[task["output_language"]] = text
+        return files
+
+    def read(file, language):
+        location = "/api/v1/artifacts/" + file["id"]
+        assert client.get(location + "/content", headers=other).status_code == 404
+        link = _json(client.get(location + "/download", headers=auth))
+        response = client.get(link["content_path"], headers=auth)
+        assert response.status_code == 200 and hashlib.sha256(response.content).hexdigest() == file["sha256"]
+        assert FACTS[language] in response.content.decode()
+        return response.content
+
+    files = work("সিদ্ধান্তগুলো বাংলায় একটা রিপোর্ট বানাও এবং টিমের জন্য ইংরেজিতে ইমেইলের খসড়া লেখো। পাঠাবে না।",
+                 "meeting-work", {REPORT: "bn", EMAIL: "en"}, first)
+    original = {lang: read(file, lang) for lang, file in files.items()}
+    chat("Which deadline needs attention?", files["bn"]["id"], "report-chat", "১৭ ডিসেম্বর", "17 December 2026")
+    revised = work("আগের রিপোর্টটা রেখো। শুধু ইমেইলটা আরবিতে লিখো।", "email-revision", {EMAIL: "ar"})
+    assert set(revised) == {"ar"} and revised["ar"]["id"] != files["en"]["id"]
+    read(revised["ar"], "ar")
+    assert original == {lang: read(file, lang) for lang, file in files.items()}
+    assert _counts(container) == {"AgentRun": 2, "AgentOutbox": 2, "Task": 3, "Artifact": 12,
+                                  "ToolReceipt": 3, "ModelAttempt": 3}
+    with container.repository.sessions() as db:
+        assert db.scalar(select(func.count()).select_from(ExternalAction)) == 0
