@@ -1,4 +1,5 @@
 """The proposer emits inert source. Only the isolated Fly lane executes proposals."""
+from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 
@@ -9,16 +10,40 @@ from scripts import evolution_repair as repair
 ROOT = Path(__file__).resolve().parents[1]
 
 
-@pytest.mark.parametrize("case", ["normalized_span", "failure_unclassified"])
-def test_source_exact_separate_tests_and_bounded_repair(case):
-    contract = repair.TARGETS[case]
-    content = (ROOT / contract.path).read_bytes()
-    anchor = sha256(content).hexdigest()
-    # A fixed baseline reproduced independently even after a reviewed fix lands.
-    if anchor != contract.sha256:
+@pytest.fixture
+def trial_source(monkeypatch):
+    """Keep unit coverage after the real product modules advance past a reviewed pin.
+
+    Only the test process can select these inert snippets. The qualification lane
+    continues to check actual source bytes against the original hard pins.
+    """
+    snippets = {
+        "normalized_span": (b"def span(start, end, mapped_start, mapped_end):\n"
+                            b"    if end <= 0:\n        return mapped_start, mapped_start\n"
+                            b"    else:\n        return mapped_start, mapped_end\n"),
+        "failure_unclassified": (b'CATEGORIES = {\n'
+                                 b'    "sandbox_runner_unavailable": "sandbox_or_worker_failure",\n}\n'),
+    }
+
+    def source(case):
+        target = repair.TARGETS[case]
+        data = (ROOT / target.path).read_bytes()
+        if sha256(data).hexdigest() == target.sha256:
+            return data
         with pytest.raises(ValueError):
-            repair.propose(case, content, contract.first, previous=None)
-        return
+            repair.propose(case, data, target.first, previous=None)
+        sample = snippets[case]
+        monkeypatch.setattr(repair, "TARGETS", {
+            **repair.TARGETS, case: replace(target, sha256=sha256(sample).hexdigest())})
+        return sample
+
+    return source
+
+
+@pytest.mark.parametrize("case", ["normalized_span", "failure_unclassified"])
+def test_source_exact_separate_tests_and_bounded_repair(case, trial_source):
+    content = trial_source(case)
+    contract = repair.TARGETS[case]
     with pytest.raises(ValueError):
         repair.propose(case, content + b" ", contract.first, previous=None)
     with pytest.raises(ValueError):
@@ -58,9 +83,9 @@ def test_isolated_case_plan_and_cancellation(case):
         trial.run_trial(case, data, lambda *args: pytest.fail("Cancelled"), active=lambda: False)
 
 
-def test_worker_error_does_not_trigger_a_repair_or_pass():
+def test_worker_error_does_not_trigger_a_repair_or_pass(trial_source):
     from scripts import evolution_fly_trial as trial
-    source = (ROOT / repair.TARGETS["normalized_span"].path).read_bytes()
+    source = trial_source("normalized_span")
     calls = []
 
     def unavailable(*args, **kwargs):
@@ -116,14 +141,11 @@ def _synthetic_runner(name, driver, cases, *, extra_files):
 
 
 @pytest.mark.parametrize("case", ["normalized_span", "failure_unclassified"])
-def test_review_recomputes_receipts_and_rejects_tampering(case):
+def test_review_recomputes_receipts_and_rejects_tampering(case, trial_source):
     from copy import deepcopy
     from scripts import evolution_fly_trial as trial
+    data = trial_source(case)
     target = repair.TARGETS[case]
-    data = (ROOT / target.path).read_bytes()
-    if sha256(data).hexdigest() != target.sha256:
-        assert trial.run_trial(case, data, _synthetic_runner, active=lambda: True)["outcome"] == "source_drift"
-        return
     report = trial.run_trial(case, data, _synthetic_runner, active=lambda: True)
     assert trial.verified_proposal(case, data, report).attempt == 2
     for field, value in (("scope", "production"), ("publication_authorized", True)):
@@ -136,7 +158,7 @@ def test_review_recomputes_receipts_and_rejects_tampering(case):
             trial.verified_proposal(case, data, changed)
 
 
-def test_review_branch_is_exact_resumable_and_owner_scoped(tmp_path):
+def test_review_branch_is_exact_resumable_and_owner_scoped(tmp_path, trial_source):
     import subprocess
     pytest.importorskip("sqlalchemy")
     from scripts import evolution_fly_trial as trial
@@ -147,11 +169,8 @@ def test_review_branch_is_exact_resumable_and_owner_scoped(tmp_path):
     from services.coworker.errors import CoworkerError
 
     case = "normalized_span"
+    data = trial_source(case)
     target = repair.TARGETS[case]
-    data = (ROOT / target.path).read_bytes()
-    if sha256(data).hexdigest() != target.sha256:
-        assert trial.run_trial(case, data, _synthetic_runner, active=lambda: True)["outcome"] == "source_drift"
-        return
     repo = tmp_path / "repo"
     repo.mkdir()
 
