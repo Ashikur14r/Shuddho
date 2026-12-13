@@ -1,3 +1,31 @@
+## 13 December 2026 — EV-05 durable publication claims (in progress)
+
+Branch `feat/evolution-ev05-durable-publisher-20261213`, based on the explicit unmerged dependency #1087 at
+`6b696c3544a5541c7bb07852a80fb0dbc84a0cd7`; main at start was
+`7ea22d9146445ea70fe3dbb3ddb7992354bb3f3d`.
+
+Added a durable, default-off publication claim prototype inside the existing
+development-only `EvolutionExperiment` candidate record; no new run/action/
+notification ledger or migration. It binds repository identity, exact base/head,
+patch/evaluation/review/scope digests, uses a short lease, and treats expired
+leases and ambiguous writes as reconciliation-required. Added initial synthetic
+SQLite tests for concurrent claim contention, exact candidate binding, lost
+response adoption, ambiguous readback, and default-off behavior. Imported the
+read-only exact-head CI observer/tests from #1086 at source commit
+`3add1f429d04becb37451005dbc7671791aa06c9`.
+
+**Not yet complete or verified:** the injected narrow draft-only publisher is
+not implemented; no GitHub branch/PR write has been made; pre-write repository
+re-read, complete all-state pagination, exact diff verification, concurrent
+publisher/accepted-then-lost integration tests, review-comment feedback, CI
+correction intake, exhausted retry coverage, and the separate reviewer are
+still outstanding. No local checkout or sandbox execution was available here,
+so tests have not run locally. This is implementation-in-progress, not an
+EV-05 completion claim. Keep publisher disabled; no merge, deployment,
+production access, paid experiment, or activation. Rollback: revert this
+bounded branch. Next: finish publisher orchestration and feedback tests, then
+run exact-head CI and request independent maintainer review.
+
 ## 13 December 2026 - Isolated Evolution repair trials
 
 `feat/evolution-fly-repair-trials` depends on #1087 at `8f7d19500c0f7b51923feba30d4605202f861dbd`.
