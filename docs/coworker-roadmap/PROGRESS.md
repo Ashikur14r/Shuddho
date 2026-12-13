@@ -1,3 +1,16 @@
+## 13 December 2026 - Isolated Evolution repair trials
+
+`feat/evolution-fly-repair-trials` depends on #1087 at `8f7d19500c0f7b51923feba30d4605202f861dbd`.
+The existing fixed image qualification lane runs two five-case Python stdio suites.
+Test a real mixed-language normalization defect and unclassified worker failures.
+Use two source-pinned deterministic edits at most. Keep expected answers and the
+receipt validator outside the child. Reject changed snapshots or inconsistent receipts.
+The development output is a reproducible source/test patch requiring separate review.
+Local Fly tests passed 229, one AppArmor parser skip. CI must prove image execution.
+No production registration, permissions, holdout, release or deployment changes.
+Revert this PR to remove the optional development fixtures. Next verify the CI
+artifacts and materialize the exact selected patches on separate review branches.
+
 ## 13 December 2026 - Evolution development evidence and finite checkpoints
 
 Branch `feat/evolution-development-lifecycle` from `7ea22d9146445ea70fe3dbb3ddb7992354bb3f3d`.
