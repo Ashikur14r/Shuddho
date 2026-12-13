@@ -124,21 +124,25 @@ def prepare(*, repository: Path, revision: str, owner: str, intake, report: dict
                                      "evaluation_pending", "evaluation_passed", "review_pending"}:
             raise CoworkerError("evolution_review_inactive", "Review is no longer active.", 409)
 
-    for index, row in enumerate(report["attempts"]):
+    # The first Fly proposal is a failed intermediate attempt, not a second
+    # durable candidate. Keep its patch, snapshot and receipt as immutable
+    # history on the final candidate so the bounded two-candidate budget still
+    # has one slot for a later CI correction.
+    first, final = report["attempts"]
+    cid = str(uuid5(UUID(eid), final["patch_sha256"]))
+    intake.register_candidate(owner, eid, cid, final["patch_sha256"], exp["baseline"])
+    steps = [
+        ("coding", first["patch_sha256"]),
+        ("testing", first["snapshot_sha256"]),
+        ("repairing", first["receipt_sha256"]),
+        ("testing", final["snapshot_sha256"]),
+        ("evaluation_pending", final["receipt_sha256"]),
+        ("evaluation_passed", evidence["observation_sha256"]),
+        ("review_pending", final["patch_sha256"]),
+    ]
+    for sequence, (state, reference) in enumerate(steps):
         check()
-        digest = row["patch_sha256"]
-        cid = str(uuid5(UUID(eid), digest))
-        intake.register_candidate(owner, eid, cid, digest, exp["baseline"])
-        steps = [("coding", digest), ("testing", row["snapshot_sha256"])]
-        if index == 0:
-            steps.append(("repairing", row["receipt_sha256"]))
-        else:
-            steps.extend([("evaluation_pending", row["receipt_sha256"]),
-                          ("evaluation_passed", evidence["observation_sha256"]),
-                          ("review_pending", digest)])
-        for sequence, (state, reference) in enumerate(steps):
-            check()
-            intake.checkpoint(owner, eid, cid, sequence, state, reference)
+        intake.checkpoint(owner, eid, cid, sequence, state, reference)
 
     def check_review():
         check()
