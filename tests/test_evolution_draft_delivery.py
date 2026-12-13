@@ -251,3 +251,16 @@ def test_exact_feedback_after_green_ci_returns_to_bounded_correction(sessions):
     assert feedback(host, finding) == feedback(host, finding) == "correction_pending"
     with pytest.raises(CoworkerError):
         feedback(host, replace(finding, comment_id=43))
+
+
+def test_preexisting_draft_cannot_change_number_between_reads(sessions):
+    host = Host(sessions)
+    drafts = iter((host.draft, replace(host.draft, number=88)))
+
+    def read():
+        return replace(host.snapshot, pull_requests=(next(drafts),))
+
+    with pytest.raises(ValueError, match="Previously observed draft changed"):
+        host.run(read=read)
+    assert not host.writes
+    assert host.intake.get("alice", host.eid)["state"] == "pr_ready"
