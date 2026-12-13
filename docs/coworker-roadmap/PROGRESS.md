@@ -1,3 +1,24 @@
+## 13 December 2026 - Evolution development evidence and finite checkpoints
+
+Branch `feat/evolution-development-lifecycle` from `7ea22d9146445ea70fe3dbb3ddb7992354bb3f3d`.
+Adapted #1084 at `a9cecc01e685deda40dc4b6014d4de28029b9f56`. Its 0074 application
+migration conflicts with multiple 0073 release contracts. Keep the experiment model in
+separate development metadata. Provision its table explicitly in a disposable development
+database with test accounts, never during application startup. No release changes.
+Development-only intake binds approved digest, exact source and structured diagnosis.
+Row-locked checkpoints share two patch slots across repairs and CI correction. A disabled
+Temporal observer consumes opaque references from a trusted lookup and stops at review.
+It does not grant approval. Proactive checks the four-file task summary count.
+
+Initial missing intake and four invalid artifact summaries reproduced. Independent review
+found stale candidate, exhausted rejection and stored identity/diagnosis bugs. Regression
+tests now cover each. Local focused intake, adapter, workflow, migration and quality checks
+passed 162/162. Temporal sandbox import passed. A 40/40 development-only calibration of
+reference outputs is not model evaluation. No hosted execution, provider, promotion,
+staging or production qualification. Source only, disabled. Next connect approved
+snapshots to isolated Fly experiments. Revert source to roll back and retain development
+evidence separately. Exact head and checks are recorded on the draft PR.
+
 ## 12 December 2026 — EV-05 exact reviewed draft handoff and reconciliation
 
 Add a read-only handoff for a trusted host: exact candidate/base/head/patch/evaluation identity, independent current review, complete observed regular-file changes against a separately approved scope, stable logical branch and all-state draft PR reconciliation. Reject drift, duplicate or finalized PRs, and uncertain missing submissions. No write credentials, mutation or authorization in the module. Local synthetic tests on Python 3.13.5: RED 38 missing-module failures; GREEN 38 passed, zero skips. Full checkout unavailable (GitHub DNS); CI on original head passed all eight jobs. Independent review pending. Existing read-only GitHub App remains unchanged. EV-04 PR #1082 is merged; authenticated evaluation/approval intake, durable publication claim, separate write transport and CI correction integration remain incomplete. No deployment or activation. Rollback: revert this bounded PR.
