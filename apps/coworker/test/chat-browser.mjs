@@ -12,6 +12,7 @@ const output = await mkdtemp(join(tmpdir(), "rukh-chat-browser-"));
 await mkdir(join(output, "screenshots"));
 await build({ entryPoints: ["apps/coworker/test/chat-browser-fixture.tsx"], bundle: true,
   outfile: join(output, "index.js"), platform: "browser", format: "esm", jsx: "automatic",
+  loader: { ".woff": "dataurl", ".woff2": "dataurl" },
   define: { "import.meta.env": "{}", "process.env.NODE_ENV": '"production"' } });
 await writeFile(join(output, "index.html"), '<!doctype html><html lang="en"><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/index.css"><div id="root"></div><script type="module" src="/index.js"></script></html>');
 const server = createServer(async (request, response) => {
@@ -26,7 +27,7 @@ const results = [];
 try {
   browser = await chromium.launch({ headless: true, executablePath: process.env.RUKH_BROWSER_EXECUTABLE || undefined,
     args: ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"] });
-  for (const [name, width, height] of [["desktop", 1440, 1000], ["laptop", 1366, 768], ["tablet", 1024, 768], ["mobile", 390, 844], ["small-mobile", 375, 812]]) {
+  for (const [name, width, height] of [["desktop", 1440, 1000], ["laptop", 1366, 768], ["tablet", 1024, 768], ["portrait-tablet", 820, 1024], ["mobile", 390, 844], ["small-mobile", 375, 812]]) {
     const page = await browser.newPage({ viewport: { width, height } });
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
@@ -60,20 +61,30 @@ try {
     assert.ok(afterReply.y >= 0 && afterReply.y + afterReply.height <= height, `${name}: replies must not push composer below viewport`);
     assert.ok(await page.locator(".rukh-message-list").evaluate(list => list.scrollHeight - list.scrollTop - list.clientHeight < 96), `${name}: new reply is visible`);
     await page.screenshot({ path: join(output, "screenshots", `${name}-chat.png`), fullPage: true });
-    if (width <= 1220) {
-      const trigger = page.getByRole("button", { name: "Open conversations", exact: true });
+    const drawer = width <= 900;
+    if (drawer) {
+      const trigger = page.getByRole("button", { name: "Open navigation", exact: true });
       await trigger.click();
+    }
+    {
       const search = page.getByRole("searchbox", { name: "Search conversations" });
       await search.fill("study");
       assert.equal(await page.locator(".rukh-conversation-items li").count(), 1);
-      await page.keyboard.press("Escape");
-      await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "Open conversations");
+      await search.fill("");
     }
-    await page.getByRole("button", { name: "New conversation", exact: true }).click();
+    if (drawer) {
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "Open navigation");
+    }
+    const navigation = page.getByRole("button", { name: "Open navigation", exact: true });
+    if (drawer) await navigation.click();
+    await page.getByRole("button", { name: "New chat", exact: true }).click();
     assert.equal(await composer.inputValue(), "");
-    await page.getByText("What should we work on?", { exact: true }).waitFor();
+    await page.getByRole("heading", { name: "What shall we work on today?", exact: true }).waitFor();
+    if (drawer) await navigation.click();
     const theme = page.getByRole("button", { name: /Switch to dark theme/ });
     await theme.click();
+    if (drawer) await page.keyboard.press("Escape");
     await page.screenshot({ path: join(output, "screenshots", `${name}-dark.png`), fullPage: true, animations: "disabled" });
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
     assert.deepEqual(errors, [], `${name}: browser errors`);

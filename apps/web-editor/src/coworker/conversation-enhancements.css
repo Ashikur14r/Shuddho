@@ -398,3 +398,36 @@
 
 /* Exact memory IDs remain readable on narrow review panels. */
 .rukh-memory-fact-id { overflow-wrap: anywhere; }
+
+.rukh-message-composer .rw-modes {
+  display: inline-flex; align-items: center; flex-shrink: 0; padding: 3px;
+  border: 1px solid var(--rukh-border); border-radius: 12px; background: var(--rukh-bg);
+}
+.rukh-message-composer .rw-modes button, .rukh-message-composer .rw-attachments button {
+  background: transparent; color: var(--rukh-muted); border: none; padding: 6px 12px;
+  font: inherit; font-weight: 550; font-size: 13px; min-height: 32px; cursor: pointer; border-radius: 9px;
+}
+.rukh-message-composer .rw-modes button[aria-pressed="true"] {
+  background: var(--rukh-surface); color: var(--rukh-text); box-shadow: var(--rukh-shadow-sm);
+}
+.rukh-message-composer .rw-modes button:focus-visible, .rw-attachments button:focus-visible {
+  outline: 2px solid var(--rukh-accent); outline-offset: 1px;
+}
+.rukh-message-composer .rw-attachments {
+  display: flex; flex-wrap: wrap; list-style: none; padding: 0; margin: 0 0 6px;
+  gap: 6px; max-height: 16dvh; overflow: auto;
+}
+.rw-attachments li {
+  display: flex; align-items: center; max-width: 100%; background: var(--rukh-bg);
+  border-radius: 9px; padding-inline-start: 10px; font-size: 13px;
+}
+.rw-attachments bdi { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.rukh-message-composer .rukh-composer-tools > div { right: -44px; max-width: 72vw; }
+.rukh-message-composer .rukh-composer-tools summary { list-style: none; }
+.rukh-message-composer .rukh-composer-tools summary::-webkit-details-marker { display: none; }
+@media (max-width: 540px) {
+  .rukh-coworker-app .rukh-message-composer .rukh-composer-controls { gap: 3px; flex-wrap: wrap; }
+  .rukh-message-composer .rw-modes button { padding: 5px 8px; min-height: 34px; }
+  .rukh-message-composer .rukh-composer-tools summary { padding: 10px 5px; }
+  .rukh-message-composer .rukh-composer-tools > div { right: -86px; }
+}

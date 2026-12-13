@@ -32,6 +32,8 @@ function chatSupportsSource(source: Record<string, unknown>, manifest: Workspace
   return Boolean(name && /\.(pdf|txt|docx|csv|xlsx|pptx)$/i.test(name));
 }
 
+type SubmissionIntent = "chat" | "work" | "save";
+
 /** CW-07: messages are not run authorizations; explicit dispatch is a separate click. */
 export default function ConversationWorkspace({ client, openAgent, initialDraft = "", onInitialDraftChange, onNavigate, email, signOut, startEmpty = false }: {
   startEmpty?: boolean;
@@ -68,7 +70,17 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
   const [memoryDraft, setMemoryDraft] = useState("");
   const [chatAvailable, setChatAvailable] = useState(false);
   const [groundedAvailable, setGroundedAvailable] = useState(false);
-  const [chatMode, setChatMode] = useState(false);
+  const [choice, setChoice] = useState<SubmissionIntent | null>(null);
+  const [capabilitiesReady, setCapabilitiesReady] = useState(typeof client.runtimeManifest !== "function");
+  const [workAvailable, setWorkAvailable] = useState(typeof client.runtimeManifest !== "function");
+  const intent: SubmissionIntent = choice ?? (chatAvailable || !capabilitiesReady ? "chat" : "save");
+  const submitting = useRef(false);
+  const scope = useRef<AbortController | null>(null);
+  useEffect(() => {
+    const current = new AbortController();
+    scope.current = current;
+    return () => current.abort();
+  }, [client, projectId]);
   const [dictating, setDictating] = useState(false);
   const [replyingId, setReplyingId] = useState("");
   const [replyErrors, setReplyErrors] = useState<Record<string, string>>({});
@@ -97,9 +109,17 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
   const refreshOrder = useRef(new RefreshOrder());
   const selectedRef = useRef(selected);
   selectedRef.current = selected;
-  useEffect(() => {
+  function clearReview() {
     setBriefMessageId(""); setBriefDraft(null); setBriefPreview(null); setBriefQuestion("");
-  }, [selected, projectId]);
+  }
+
+  useEffect(() => {
+    if (!listReady || !window.history?.replaceState || !window.location.href) return;
+    const url = new URL(window.location.href);
+    if (selected) url.searchParams.set("conversation", selected);
+    else url.searchParams.delete("conversation");
+    window.history.replaceState(window.history.state, "", url);
+  }, [listReady, selected]);
   const [mobilePanel, setMobilePanel] = useState<"conversations" | "context" | null>(null);
   const [contextOpen, setContextOpen] = useState(false);
   const mobilePanelTriggerRef = useRef<HTMLButtonElement | null>(null);
@@ -272,14 +292,16 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
     client.runtimeManifest(controller.signal).then(result => {
       if (!controller.signal.aborted) {
         const enabled = result.capabilities.conversation_replies === true;
-        setChatAvailable(enabled); setChatMode(enabled);
+        setChatAvailable(enabled);
+        setWorkAvailable(result.capabilities.agent_runtime === true && result.capabilities.runtime_v3 === true);
+        setCapabilitiesReady(true);
         setGroundedAvailable(enabled && result.capabilities.grounded_conversation_replies === true);
       }
-    }).catch(() => { if (!controller.signal.aborted) { setChatAvailable(false); setChatMode(false); setGroundedAvailable(false); } });
+    }).catch(() => { if (!controller.signal.aborted) { setChatAvailable(false); setWorkAvailable(false); setGroundedAvailable(false); setCapabilitiesReady(true); } });
     return () => controller.abort();
   }, [client]);
 
-  useEffect(() => () => { replyController.current?.abort(); }, [client, selected]);
+  useEffect(() => () => { replyController.current?.abort(); }, [client, projectId]);
   useEffect(() => { setEditingTitle(false); setRenameDraft(""); }, [selected]);
 
   const lastReply = messages[messages.length - 1]?.assistant_reply;
@@ -408,6 +430,10 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
   async function linkProjectConversation(conversationId: string) {
     if (!projectId) return;
     const project = await client.project(projectId);
+    if (project.resources.some(item => item.resource_type === "conversation" && item.resource_id === conversationId)) {
+      setProjectContext(project);
+      return;
+    }
     const linked = await client.linkProjectResource(project.id, "conversation", conversationId, project.revision);
     setProjectContext(linked);
   }
@@ -424,7 +450,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
       await linkProjectConversation(record.id);
       const response = await client.conversations();
       setConversations(response.items);
-      setSelected(record.id);
+      resetThread(); setSelectedSources([]); setSelectedMemoryPins([]); setSelected(record.id);
       firstMessage.current = null;
       setMobilePanel(null);
       setTitle("");
@@ -436,8 +462,17 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
     } finally { setWorking(false); }
   }
 
+  function resetThread() {
+    clearReview();
+    setChoice(null);
+    replyController.current?.abort();
+    setReplyErrors({}); setSteeringMessageId(""); setSteeringDraft("");
+    setUploadError(""); setError(""); setNotice("");
+  }
+
   function startNew() {
     if (working) return;
+    resetThread();
     setSelected(""); setDraft(""); onInitialDraftChange?.(""); setSelectedSources([]); setSelectedMemoryPins([]); setError(""); setNotice("");
     setEditingTitle(false); setRenameDraft("");
     setMobilePanel(null); messageKey.current = null; firstMessage.current = null;
@@ -446,7 +481,9 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
 
   async function send(event: FormEvent) {
     event.preventDefault();
-    if (!listReady || disabled || working || dictating || !draft.trim()) return;
+    if (composerDisabled || submitting.current || dictating || !draft.trim() || unavailable) return;
+    const operation = scope.current!;
+    submitting.current = true;
     setWorking(true); setError(""); setNotice("");
     try {
       const text = draft.trim();
@@ -461,13 +498,16 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
           const record = await client.createConversation(Array.from(text).slice(0, 80).join(""), pending.key);
           pending.conversation = record;
         }
+        if (operation.signal.aborted) return;
         conversationId = pending.conversation.id;
       }
       if (!selected) await linkProjectConversation(conversationId);
+      if (operation.signal.aborted) return;
       const fingerprint = JSON.stringify({ conversation: conversationId, text, sources });
       if (messageKey.current?.fingerprint !== fingerprint)
         messageKey.current = { fingerprint, key: crypto.randomUUID() };
       const savedMessage = await client.appendConversationMessage(conversationId, text, messageKey.current.key, sources);
+      if (operation.signal.aborted) return;
       // Admission succeeded. Keep this thread reachable even if a subsequent read fails.
       if (!selected) {
         const created = firstMessage.current!.conversation!;
@@ -482,33 +522,41 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
       onInitialDraftChange?.("");
       setSelectedSources([]);
       messageKey.current = null;
-      const currentManifest = await client.workspaceManifest().catch(() => null);
-      if (currentManifest) setManifest(currentManifest);
-      await reloadConversation(conversationId);
-      if (chatMode && (sources.length === 0 || (groundedAvailable &&
-        sources.every(resource_id => chatSupportsSource({ resource_id }, manifest))))) {
-        setNotice("");
-        await askForReply(savedMessage);
-      } else setNotice(sources.length
-        ? "Message saved with attachments. Ask Rukh can read supported PDF, TXT, DOCX, CSV, XLSX and PPTX files; for other files use Start task."
-        : "Message saved. Choose Start task when you are ready.");
+      clearReview();
+      followLatest.current = true;
+      if (savedMessage.id) {
+        setMessages(current => [...current.filter(row => row.id !== savedMessage.id), savedMessage]);
+      }
+      // A projection outage must not lose the already admitted submission.
+      await reloadConversation(conversationId).catch(() => {
+        if (!operation.signal.aborted) setNotice("Message saved. Reconnecting to conversation history…");
+      });
+      if (operation.signal.aborted || selectedRef.current !== conversationId) return;
+      if (intent === "chat") await askForReply(savedMessage);
+      else if (intent === "work") await requestBrief(savedMessage);
+      else setNotice("Message saved. Choose Start task when you are ready.");
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Message could not be saved.");
-    } finally { setWorking(false); }
+      if (!operation.signal.aborted) setError(cause instanceof Error ? cause.message : "Message could not be saved.");
+    } finally { submitting.current = false; setWorking(false); }
   }
 
   async function proposeBrief(item: ConversationMessageRecord) {
-    if (!selected || working) return;
-    if (briefMessageId === item.id) {
-      setBriefMessageId(""); setBriefDraft(null); setBriefPreview(null); setBriefQuestion("");
-      return;
-    }
-    setBriefMessageId(item.id); setBriefPreview(null); setBriefQuestion(""); setBriefDraft(null);
+    if (!selected || working || !workAvailable) return;
+    if (briefMessageId === item.id) { clearReview(); return; }
     setWorking(true); setError("");
+    try { await requestBrief(item); } finally { setWorking(false); }
+  }
+
+  async function requestBrief(item: ConversationMessageRecord) {
+    const id = item.conversation_id;
+    const signal = scope.current!.signal;
+    if (signal.aborted || selectedRef.current !== id) return;
+    setBriefMessageId(item.id); setBriefPreview(null); setBriefQuestion(""); setBriefDraft(null);
     try {
-      const suggestion = await client.proposeConversationTaskBrief(selected, item.id, item.sequence, projectId);
-      if (selectedRef.current !== selected) return;
+      const suggestion = await client.proposeConversationTaskBrief(id, item.id, item.sequence, projectId, signal);
+      if (signal.aborted || selectedRef.current !== id) return;
       if (suggestion.state === "needs_input") {
+        setChoice("work");
         setBriefQuestion(suggestion.question ?? "Please clarify the requested task.");
       } else {
         setBriefDraft(suggestion.brief);
@@ -516,12 +564,14 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
         setBriefPreview({ response: suggestion, memorySelectionEnabled: false });
       }
     } catch (cause) {
+      if (signal.aborted || selectedRef.current !== id) return;
       setError(cause instanceof Error ? cause.message : "Task brief proposal failed.");
-      // Allow a manual review when the proposal provider is offline.
-      setBriefDraft({ objective: item.text.slice(0, 4000), deliverables: ["Requested task output"],
+      if (cause instanceof WorkspaceError && [401, 403, 404, 409].includes(cause.status)) return;
+      if (item.text.length > 4000) setNotice("The manual objective was shortened. Review the omitted text before starting.");
+      setBriefDraft({ objective: Array.from(item.text).slice(0, 4000).join(""), deliverables: ["Requested task output"],
         constraints: [], source_ids: item.selected_sources.map(source => String(source.resource_id)),
         relevant_message_ids: [item.id], output_language: "auto" });
-    } finally { setWorking(false); }
+    }
   }
 
   function editBrief(patch: Partial<TaskBrief>) {
@@ -607,7 +657,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
       await client.deleteConversation(selected);
       const response = await client.conversations();
       setConversations(response.items);
-      setSelected(response.items[0]?.id ?? "");
+      resetThread(); setSelectedSources([]); setSelectedMemoryPins([]); setSelected(response.items[0]?.id ?? "");
       setEditingTitle(false); setRenameDraft("");
       setNotice("Conversation deleted.");
     } catch (cause) {
@@ -625,6 +675,11 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
   const hasGeneratingReply = messages.some(item => item.assistant_reply?.state === "generating");
   const composerDisabled = working || uploadingSource || Boolean(replyingId) || hasGeneratingReply || disabled || !listReady
     || projectContextLoading || Boolean(projectContextError);
+  const unavailable = intent === "save" ? "" : !capabilitiesReady ? "Checking available modes…"
+    : intent === "work" ? (workAvailable ? "" : "Work is off for this workspace. Choose Chat or Save only.")
+    : !chatAvailable ? "Chat is unavailable. Choose Save only or try again later."
+    : selectedSources.length && (!groundedAvailable || selectedSources.some(resource_id => !chatSupportsSource({ resource_id }, manifest)))
+      ? "Chat cannot read these files. Remove them, choose Work or select Save only." : "";
   // Load the newest result eagerly; older histories may contain thousands of runs.
   const latestRunMessageId = [...messages].reverse().find(item => item.resource_links.some(link => link.resource_type === "agent_run"))?.id;
   const statusByMessage = new Map(activity.map(item => [item.message_id, item]));
@@ -683,7 +738,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
         setSelectedSources(current => current.includes(source.version_id)
           ? current
           : current.length < 5 ? [...current, source.version_id] : current);
-        setNotice("Uploaded " + uploaded.filename + ". Ask Rukh can answer questions from supported files. Start task is separate for Agent actions.");
+        setNotice("Uploaded " + uploaded.filename + ". Choose Ask Rukh for supported files or Work to prepare a task.");
       } else {
         setNotice("Uploaded " + uploaded.filename + ". Remove a selected source before attaching another; the limit is five.");
       }
@@ -765,7 +820,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
         </form>
         <ul className="rukh-conversation-items">
           {filteredConversations.map(item => <li key={item.id}>
-            <button type="button" disabled={working} aria-pressed={selected === item.id} onClick={() => { setSelected(item.id); setDraft(""); onInitialDraftChange?.(""); setSelectedSources([]); setSelectedMemoryPins([]); setEditingTitle(false); setRenameDraft(""); messageKey.current = null; setMobilePanel(null); firstMessage.current = null; }}>
+            <button type="button" disabled={working || uploadingSource} aria-pressed={selected === item.id} onClick={() => { resetThread(); setSelected(item.id); setDraft(""); onInitialDraftChange?.(""); setSelectedSources([]); setSelectedMemoryPins([]); setEditingTitle(false); setRenameDraft(""); messageKey.current = null; setMobilePanel(null); firstMessage.current = null; }}>
               <span className="rukh-conversation-item-title">{item.title}</span>
               <small>{new Date(item.updated_at).toLocaleDateString(undefined, { month: "short", day: "numeric" })}</small>
             </button>
@@ -828,7 +883,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
               const activeRun = run && !["completed", "failed", "cancelled", "needs_input", "blocked"].includes(run.state);
               const canSteer = Boolean(activeRun && run?.runtime_version === 3
                 && ["queued", "planning", "running"].includes(run.state) && !run.cancel_requested);
-              const canDispatch = !linked && item.sequence === selectedConversation?.message_sequence;
+              const canDispatch = workAvailable && !linked && item.sequence === selectedConversation?.message_sequence;
               return <li className="rukh-message rukh-chat-turn" key={item.id}>
                 <div className="rukh-user-message">
                 <span className="rukh-message-author">You</span>
@@ -953,6 +1008,14 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
             })}
           </ol>}
         <form className="rukh-message-composer" aria-label="Message composer" onSubmit={send}>
+          {selectedSources.length > 0 && <ul className="rw-attachments" aria-label="Selected attachments">
+            {selectedSources.map(resource_id => {
+              const name = sourceLabel({ resource_id }, manifest);
+              return <li key={resource_id}><bdi>{name}</bdi>
+                <button type="button" aria-label={"Remove " + name} disabled={composerDisabled}
+                  onClick={() => toggleSource(resource_id, false)}>×</button></li>;
+            })}
+          </ul>}
           <label className="rukh-sr-only" htmlFor="cw-conversation-message">New message</label>
           <textarea ref={composerRef} id="cw-conversation-message" dir="auto" value={draft} minLength={1} maxLength={12000}
             rows={2} disabled={composerDisabled || dictating} required onChange={event => { setDraft(event.target.value); onInitialDraftChange?.(event.target.value); }}
@@ -962,23 +1025,33 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
                 if (!composerDisabled && !dictating && draft.trim()) event.currentTarget.form?.requestSubmit();
               }
             }}
-            placeholder="Ask Rukh to do something…" />
+            placeholder={intent === "chat" ? "Ask Rukh anything…" : intent === "work" ? "Describe what you want Rukh to make…" : "Save a private note…"} />
           <div className="rukh-composer-controls">
             <button type="button" className="rukh-design-attach" aria-label="Attach files" disabled={composerDisabled} onClick={toggleContext}><NavigationIcon name="plus" /><span>Attach files</span></button>
-            {selectedSources.length > 0 && <span className="rukh-selected-source-count">{selectedSources.length} attached · Ask Rukh for supported files</span>}
-            <details className="rukh-composer-tools"><summary>Tools</summary><div>
-              {chatAvailable && <div className="rukh-chat-mode" aria-label="Message mode">
-                <button type="button" aria-pressed={chatMode} disabled={composerDisabled} onClick={() => setChatMode(true)}>Chat with Rukh</button>
-                <button type="button" aria-pressed={!chatMode} disabled={composerDisabled} onClick={() => setChatMode(false)}>Save only</button>
-              </div>}
-              <p>Ask Rukh reads selected supported files only. Start task separately for Agent actions.</p>
+            <div className="rw-modes" role="group" aria-label="Message mode">
+              <button type="button" aria-label="Chat with Rukh" aria-pressed={intent === "chat"}
+                disabled={composerDisabled} onClick={() => setChoice("chat")}>Chat</button>
+              <button type="button" aria-label="Work" aria-pressed={intent === "work"}
+                disabled={composerDisabled} onClick={() => setChoice("work")}>Work</button>
+            </div>
+            <details className="rukh-composer-tools"><summary aria-label="More message options">•••</summary><div>
+              <button type="button" className="cw-text-button" aria-label="Save only" aria-pressed={intent === "save"}
+                disabled={composerDisabled} onClick={event => {
+                  setChoice("save");
+                  event?.currentTarget.closest("details")?.removeAttribute("open");
+                  composerRef.current?.focus();
+                }}>Save only</button>
+              <p>Keep a private note without a reply or a task.</p>
             </div></details>
             <VoiceDictation key={selected} draft={draft} onDraftChange={setDraft} onListeningChange={setDictating} disabled={composerDisabled} compact />
             {replyingId && <button type="button" className="rukh-stop-stream" onClick={() => { replyController.current?.abort(); setNotice("Stopped receiving the response. A saved reply may still finish; reopen this conversation to recover it."); }}>Stop response</button>}
-            <button className="rukh-design-send" type="submit" aria-label={replyingId ? "Replying…" : working ? "Saving…" : chatMode && (!selectedSources.length || groundedAvailable && selectedSources.every(resource_id => chatSupportsSource({ resource_id }, manifest))) ? "Send message" : "Save message"} disabled={composerDisabled || dictating || !draft.trim()}><NavigationIcon name="arrow" /></button>
+            <button className="rukh-design-send" type="submit"
+              aria-label={replyingId ? "Replying…" : working ? "Saving…" : intent === "chat" ? "Send message" : intent === "work" ? "Prepare work" : "Save message"}
+              disabled={composerDisabled || dictating || Boolean(unavailable) || !draft.trim()}><NavigationIcon name="arrow" /></button>
           </div>
         </form>
-        <p className="rukh-composer-hint">{chatMode ? "Enter to send" : "Enter to save"} · Shift + Enter for a new line · {selectedSources.length ? "Selected PDFs and supported files can be cited in chat. Start task separately for actions." : "Start task separately for actions."}</p>
+        <p className="rukh-composer-hint" role="status">{unavailable || (intent === "work" ? "Review before starting · No automatic actions" :
+          intent === "chat" ? "Enter to send · Shift + Enter for a new line" : "Save only · No AI reply or task")}</p>
     </section>
 
     <aside ref={contextPanelRef} id="rukh-context-panel" hidden={!contextOpen && mobilePanel !== "context"}

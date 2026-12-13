@@ -613,7 +613,7 @@ export class CoworkerClient {
     return (await this.response(path, options)).json() as Promise<T>;
   }
   runtimeManifest(signal?: AbortSignal) {
-    return this.json<{ capabilities: { conversation_replies?: boolean; grounded_conversation_replies?: boolean; projects?: boolean; fly_github?: boolean } }>("/api/v1/runtime-manifest", { signal });
+    return this.json<{ capabilities: { agent_runtime?: boolean; runtime_v3?: boolean; conversation_replies?: boolean; grounded_conversation_replies?: boolean; projects?: boolean; fly_github?: boolean } }>("/api/v1/runtime-manifest", { signal });
   }
   async replyToConversationMessageStream(
     id: string, messageId: string, sequence: number,
@@ -900,10 +900,10 @@ export class CoworkerClient {
       body: JSON.stringify({ text, client_request_key: key, selected_resource_ids: selectedResourceIds }),
     });
   }
-  proposeConversationTaskBrief(id: string, messageId: string, sequence: number, projectId?: string | null) {
+  proposeConversationTaskBrief(id: string, messageId: string, sequence: number, projectId?: string | null, signal?: AbortSignal) {
     return this.json<TaskBriefPreview>(
       "/api/v1/conversations/" + identifier(id) + "/messages/" + identifier(messageId) + "/task-brief/propose", {
-        method: "POST", headers: { "Content-Type": "application/json" },
+        signal, method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ expected_sequence: sequence,
           ...(projectId ? { project_id: identifier(projectId) } : {}) }),
       });

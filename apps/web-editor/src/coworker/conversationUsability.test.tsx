@@ -825,3 +825,72 @@ for (const unavailable of ["pending", "error"] as const) {
     }, data);
   });
 }
+
+test("first Work submission in a project uses its accepted turn exactly once and waits for review", async () => {
+  const data = fixture();
+  const events: string[] = [];
+  const items: ConversationMessageRecord[] = [];
+  const project = { id: "p", name: "Planning", revision: 1, resources: [] };
+  Object.assign(data.client, {
+    project: async () => project,
+    linkProjectResource: async (id: string, type: string, link: string) => {
+      events.push([id, type, link].join("/"));
+      return { ...project, resources: [{ resource_type: type, resource_id: link }] };
+    },
+    runtimeManifest: async () => ({ capabilities: { conversation_replies: true, agent_runtime: true, runtime_v3: true } }),
+    conversationHistory: async () => ({ items: [...items] }),
+    conversations: async () => ({ items: items.length ? [{ ...record, message_sequence: 1 }] : [] }),
+    appendConversationMessage: async (id: string, text: string) => {
+      events.push("append");
+      items.push({ id: "m", conversation_id: id, sequence: 1, text, selected_sources: [], resource_links: [], created_at: timestamp });
+      return items[0];
+    },
+    replyToConversationMessage: async () => { events.push("reply"); },
+    proposeConversationTaskBrief: async (...args: unknown[]) => {
+      events.push(args.slice(0, 4).join("/"));
+      return { state: "ready", canonical_digest: "approved-preview",
+        brief: { objective: "Draft the report", constraints: [], deliverables: ["Report"], source_ids: [], output_language: "bn" } };
+    },
+  });
+  await mount(async tree => {
+    const composer = tree.root.findByProps({ id: "cw-conversation-message" });
+    await act(async () => composer.props.onChange({ target: { value: "রিপোর্ট লিখুন" } }));
+    for (const label of ["Work", "Chat with Rukh", "Work"]) {
+      await act(async () => tree.root.findByProps({ "aria-label": label }).props.onClick());
+      assert.equal(composer.props.value, "রিপোর্ট লিখুন");
+      assert.deepEqual(events, []);
+    }
+    const submit = () => tree.root.findByProps({ "aria-label": "Message composer" }).props.onSubmit({ preventDefault() {} });
+    await act(async () => { await Promise.all([submit(), submit()]); });
+    assert.deepEqual(events, ["p/conversation/conversation-1", "append", "conversation-1/m/1/p"]);
+    assert.equal(data.calls.creates.length, 1);
+    assert.equal(data.calls.dispatches, 0);
+    assert.equal(tree.root.findAllByProps({ "aria-label": "Review task brief" }).length, 1);
+  }, data, {}, "?project=p");
+});
+
+test("disabled Work and unsupported Chat require an explicit alternative, Save only never asks or proposes", async () => {
+  const data = fixture();
+  const manifest = await data.client.workspaceManifest();
+  manifest.artifacts.push({ artifact_id: "zip", name: "archive.zip", available: true, sha256: "a".repeat(64), trust: "untrusted_source" });
+  const calls: string[] = [];
+  Object.assign(data.client, {
+    workspaceManifest: async () => manifest,
+    runtimeManifest: async () => ({ capabilities: { conversation_replies: true, grounded_conversation_replies: true, agent_runtime: false } }),
+    replyToConversationMessage: async () => calls.push("reply"),
+    proposeConversationTaskBrief: async () => calls.push("proposal"),
+  });
+  await mount(async tree => {
+    await act(async () => tree.root.findByProps({ "aria-label": "Work" }).props.onClick());
+    await send(tree, "Archive");
+    await act(async () => tree.root.findByProps({ "aria-label": "Chat with Rukh" }).props.onClick());
+    await act(async () => tree.root.findByProps({ "aria-label": "Attach generated artifact archive.zip" }).props.onChange({ target: { checked: true } }));
+    await send(tree, "Archive");
+    assert.equal(data.calls.messages.length, 0);
+    await act(async () => tree.root.findByProps({ "aria-label": "Save only" }).props.onClick());
+    await send(tree, "Archive");
+    assert.equal(data.calls.messages.length, 1);
+    assert.deepEqual(calls, []);
+    assert.equal(data.calls.dispatches, 0);
+  }, data);
+});

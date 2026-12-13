@@ -1,3 +1,14 @@
+## 13 December 2026 — CW-07 unified Chat and Work composer
+
+Branch `feat/unified-chat-work` from `7ea22d9146445ea70fe3dbb3ddb7992354bb3f3d`.
+One conversation and one explicit submission intent. First Work in a project binds the accepted
+turn to a proposal. No implicit dispatch. Keep signed-in drafts out of public entry storage.
+The missing mode and account-switch tests failed before the fixes. Locally 388 web tests,
+4 standalone tests, both builds and six synthetic browser viewports passed. No skips.
+Existing conversation, reply and Runtime v3 gates apply. No activation or deployment.
+Revert the PR to roll back. Next connect answer handoff, multilingual review and private results.
+Published head and CI are tracked on the draft. Staging and production remain unqualified.
+
 ## 12 December 2026 — EV-05 exact reviewed draft handoff and reconciliation
 
 Add a read-only handoff for a trusted host: exact candidate/base/head/patch/evaluation identity, independent current review, complete observed regular-file changes against a separately approved scope, stable logical branch and all-state draft PR reconciliation. Reject drift, duplicate or finalized PRs, and uncertain missing submissions. No write credentials, mutation or authorization in the module. Local synthetic tests on Python 3.13.5: RED 38 missing-module failures; GREEN 38 passed, zero skips. Full checkout unavailable (GitHub DNS); CI on original head passed all eight jobs. Independent review pending. Existing read-only GitHub App remains unchanged. EV-04 PR #1082 is merged; authenticated evaluation/approval intake, durable publication claim, separate write transport and CI correction integration remain incomplete. No deployment or activation. Rollback: revert this bounded PR.
