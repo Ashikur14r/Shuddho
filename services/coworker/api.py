@@ -1979,6 +1979,7 @@ async def propose_conversation_task_brief(
         identity.account_id, str(conversation_id), str(message_id),
         expected_sequence=payload.expected_sequence,
         project_id=str(payload.project_id) if payload.project_id is not None else None,
+        reference_message_id=str(payload.reference_message_id) if payload.reference_message_id else None,
     )
 
 

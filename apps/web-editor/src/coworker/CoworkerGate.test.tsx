@@ -196,3 +196,18 @@ test("signed-out Coworker uses the approved workspace navigation and New chat cl
     assert.equal(tree.root.findByProps({ id: "rukh-first-message" }).props.value, "");
   });
 });
+
+test("private signed-in drafts do not return to the public entry or another session", async () => {
+  await withGate(() => ({}), async (tree, auth) => {
+    await act(async () => tree.root.findByProps({ id: "rukh-first-message" }).props.onChange({ target: { value: "Before sign-in" } }));
+    await act(async () => auth!.emit({ user: { id: "first", email: "first@example.test" } }));
+    const draft = tree.root.findByProps({ id: "cw-conversation-message" });
+    assert.equal(draft.props.value, "Before sign-in");
+    await act(async () => draft.props.onChange({ target: { value: "Private document question" } }));
+    assert.equal(window.sessionStorage.getItem("rukh-coworker-entry-draft:v1"), null);
+    await act(async () => auth!.emit({ user: { id: "second" } }));
+    assert.equal(tree.root.findByProps({ id: "cw-conversation-message" }).props.value, "");
+    await act(async () => auth!.emit(null));
+    assert.equal(tree.root.findByProps({ id: "rukh-first-message" }).props.value, "");
+  });
+});
