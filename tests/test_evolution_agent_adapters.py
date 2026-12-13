@@ -125,7 +125,8 @@ def proactive_inputs():
                   "schedule": {"kind": "weekly", "weekdays": ["thu"], "hour": 9, "minute": 0}}
     run = {"id": "r1", "persistent_goal_id": "g1", "persistent_goal_revision": 3, "output_language": "ar",
            "state": "completed", "input_version_ids": ["v1"], "action_ids": [], "created_at": due,
-           "tool_results": [{"status": "completed", "resource_type": "task", "resource_id": "t1"}]}
+           "tool_results": [{"status": "completed", "resource_type": "task", "resource_id": "t1",
+                             "summary": {"artifact_count": 4}}]}
     return dict(automation=automation, due_at=due, occurrences=[{"id": "o1", "automation_id": "a1",
                 "automation_revision": 2, "due_at": due, "run_id": "r1", "state": "accepted"}],
                 runs=[run], task_ids=["t1"], versions=["v1"], sends=0)
@@ -173,3 +174,10 @@ def test_proactive_fixture_digest_binds_reviewed_schedule_and_revision():
     new = adapters.proactive(**CASE, **second)
     assert old["passed"] and new["passed"]
     assert old["fixture_sha256"] != new["fixture_sha256"]
+
+
+@pytest.mark.parametrize("artifact_count", [0, 3, 5, None])
+def test_proactive_rejects_completed_run_without_exact_private_artifact_bundle(artifact_count):
+    args = proactive_inputs()
+    args["runs"][0]["tool_results"][0]["summary"] = {"artifact_count": artifact_count}
+    assert not adapters.proactive(**CASE, **args)["passed"]

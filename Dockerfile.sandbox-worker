@@ -14,6 +14,10 @@ WORKDIR /worker
 COPY scripts/sandbox_worker.py /worker/sandbox_worker.py
 COPY scripts/fly_stdio_profile.py /worker/fly_stdio_profile.py
 COPY scripts/sandbox_apparmor.py scripts/sandbox_entrypoint.py scripts/sandbox_image_qualification.py /worker/
+# Fixed development fixtures are read as data only by the qualification lane.
+COPY scripts/evolution_repair.py scripts/evolution_fly_trial.py /worker/
+COPY services/normalizer/shuddho_normalizer/normalizer.py /worker/fixtures/normalized_span.txt
+COPY services/coworker/evolution_diagnosis.py /worker/fixtures/failure_unclassified.txt
 COPY infra/sandbox-worker.apparmor /worker/apparmor/sandbox-worker.apparmor
 # Keep the trusted supervisor root-owned. The dedicated non-root UID avoids
 # sharing RLIMIT_NPROC accounting with service images' conventional UID 999.
