@@ -1,36 +1,23 @@
-## 13 December 2026 - Isolated Evolution repair trials
+## 13 December 2026 — CW-07 / CW-08 reply handoff and multilingual review
 
-`feat/evolution-fly-repair-trials` depends on #1087 at `8f7d19500c0f7b51923feba30d4605202f861dbd`.
-The existing fixed image qualification lane runs two five-case Python stdio suites.
-Test a real mixed-language normalization defect and unclassified worker failures.
-Use two source-pinned deterministic edits at most. Keep expected answers and the
-receipt validator outside the child. Reject changed snapshots or inconsistent receipts.
-The development output is a reproducible source/test patch requiring separate review.
-Local Fly tests passed 229, one AppArmor parser skip. CI must prove image execution.
-No production registration, permissions, holdout, release or deployment changes.
-Revert this PR to remove the optional development fixtures. Next verify the CI
-artifacts and materialize the exact selected patches on separate review branches.
+`feat/review-chat-handoffs` on #1092 at `10861e5e46d4e53a1bdb9ed95daafadb87af4f70`.
+Reconcile uncertain replies and confirmations, scope the selected answer to bounded proposal
+context and support independent deliverable languages without changing legacy brief digests.
+Fixed an unused mobile grid row after the 40px timeline failed a new readability assertion.
+124 backend, 393 web and 4 standalone tests passed with no skips. Both builds and 6 synthetic
+Chromium viewports passed. Exact head and checks on the draft. No staging, promotion or activation.
+Revert this PR for rollback. Next verify private artifact follow-ups and worker interruption.
 
-## 13 December 2026 - Evolution development evidence and finite checkpoints
+## 13 December 2026 — CW-07 unified Chat and Work composer
 
-Branch `feat/evolution-development-lifecycle` from `7ea22d9146445ea70fe3dbb3ddb7992354bb3f3d`.
-Adapted #1084 at `a9cecc01e685deda40dc4b6014d4de28029b9f56`. Its 0074 application
-migration conflicts with multiple 0073 release contracts. Keep the experiment model in
-separate development metadata. Provision its table explicitly in a disposable development
-database with test accounts, never during application startup. No release changes.
-Development-only intake binds approved digest, exact source and structured diagnosis.
-Row-locked checkpoints share two patch slots across repairs and CI correction. A disabled
-Temporal observer consumes opaque references from a trusted lookup and stops at review.
-It does not grant approval. Proactive checks the four-file task summary count.
-
-Initial missing intake and four invalid artifact summaries reproduced. Independent review
-found stale candidate, exhausted rejection and stored identity/diagnosis bugs. Regression
-tests now cover each. Local focused intake, adapter, workflow, migration and quality checks
-passed 162/162. Temporal sandbox import passed. A 40/40 development-only calibration of
-reference outputs is not model evaluation. No hosted execution, provider, promotion,
-staging or production qualification. Source only, disabled. Next connect approved
-snapshots to isolated Fly experiments. Revert source to roll back and retain development
-evidence separately. Exact head and checks are recorded on the draft PR.
+Branch `feat/unified-chat-work` from `7ea22d9146445ea70fe3dbb3ddb7992354bb3f3d`.
+One conversation and one explicit submission intent. First Work in a project binds the accepted
+turn to a proposal. No implicit dispatch. Keep signed-in drafts out of public entry storage.
+The missing mode and account-switch tests failed before the fixes. Locally 388 web tests,
+4 standalone tests, both builds and six synthetic browser viewports passed. No skips.
+Existing conversation, reply and Runtime v3 gates apply. No activation or deployment.
+Revert the PR to roll back. Next connect answer handoff, multilingual review and private results.
+Published head and CI are tracked on the draft. Staging and production remain unqualified.
 
 ## 12 December 2026 — EV-05 exact draft CI feedback observation
 

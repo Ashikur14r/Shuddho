@@ -368,3 +368,9 @@
 .rukh-project-entry-primary:hover:not(:disabled) { background: var(--rukh-accent-hover); }
 .rukh-project-entry-primary:disabled { cursor: wait; opacity: .6; }
 .rukh-project-entry-primary:focus-visible { outline: 2px solid var(--rukh-accent); outline-offset: 3px; }
+
+/* Chat has one content row. The drawer is fixed, not a second grid item. */
+.rukh-cw-chat .rukh-cw-shell.rukh-cw-shell-chat { grid-template-rows: minmax(0, 1fr); }
+.rukh-cw-chat .rukh-cw-shell-chat .rukh-conversation-workspace { grid-template-rows: minmax(0, 1fr); }
+.rukh-cw-chat .rukh-message-list { grid-auto-rows: max-content; scroll-padding-block: 16px; }
+.rukh-cw-chat .rukh-message-list > li { min-width: 0; }

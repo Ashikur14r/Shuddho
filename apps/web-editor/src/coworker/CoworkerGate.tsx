@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { type Session } from "@supabase/supabase-js";
 import { getRukhAuthClient } from "@rukh/auth";
 import { RukhCompanionMark } from "./CoworkerWelcome";
@@ -30,6 +30,13 @@ export default function CoworkerGate({ authClientFactory = getRukhAuthClient }: 
     try { return typeof window === "undefined" ? "" : window.sessionStorage.getItem(ENTRY_DRAFT_STORAGE_KEY) ?? ""; }
     catch { return ""; }
   });
+  const draftOwner = useRef<string | null>(null);
+  function acceptSession(next: Session | null) {
+    const owner = next?.user.id ?? null;
+    if (draftOwner.current && draftOwner.current !== owner) setDraft("");
+    draftOwner.current = owner;
+    setSession(next);
+  }
   const [entryError, setEntryError] = useState("");
   const [authOpen, setAuthOpen] = useState(false);
   const currentPath = typeof window === "undefined" ? "/" : String(window.location?.pathname ?? "/");
@@ -58,9 +65,11 @@ export default function CoworkerGate({ authClientFactory = getRukhAuthClient }: 
       return;
     }
     let alive = true;
+    let observedSession = false;
     auth.auth.getSession().then(({ data, error: failure }) => {
       if (!alive) return;
-      setSession(data.session);
+      if (observedSession) return;
+      acceptSession(data.session);
       setLoading(false);
       if (failure) setEntryError("Please sign in again to open your workspace.");
     }).catch(() => {
@@ -71,7 +80,8 @@ export default function CoworkerGate({ authClientFactory = getRukhAuthClient }: 
     });
     const { data } = auth.auth.onAuthStateChange((event, next) => {
       if (!alive) return;
-      setSession(next);
+      observedSession = true;
+      acceptSession(next);
       setLoading(false);
       setPassword("");
       if (event === "PASSWORD_RECOVERY") {
@@ -98,10 +108,10 @@ export default function CoworkerGate({ authClientFactory = getRukhAuthClient }: 
 
   useEffect(() => {
     try {
-      if (draft) window.sessionStorage.setItem(ENTRY_DRAFT_STORAGE_KEY, draft);
+      if (draft && !session) window.sessionStorage.setItem(ENTRY_DRAFT_STORAGE_KEY, draft);
       else window.sessionStorage.removeItem(ENTRY_DRAFT_STORAGE_KEY);
     } catch { /* Session storage is optional; the in-memory draft remains available. */ }
-  }, [draft]);
+  }, [draft, session?.user.id]);
 
   function openAuth() {
     if (!auth) {
@@ -201,7 +211,7 @@ export default function CoworkerGate({ authClientFactory = getRukhAuthClient }: 
         signOut={async () => {
           const { error } = await auth!.auth.signOut({ scope: "local" });
           if (error) throw error;
-          setSession(null);
+          acceptSession(null);
           setNotice("");
           setEntryError("");
           setAuthOpen(false);
