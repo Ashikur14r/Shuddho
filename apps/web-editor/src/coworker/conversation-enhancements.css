@@ -431,3 +431,27 @@
   .rukh-message-composer .rukh-composer-tools summary { padding: 10px 5px; }
   .rukh-message-composer .rukh-composer-tools > div { right: -86px; }
 }
+
+.rw-reference { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; color: var(--rukh-muted); }
+.rw-reference > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rukh-task-brief-review, .rukh-task-memory-preview { min-width: 0; margin: 10px 0; overflow-wrap: anywhere; }
+.rukh-task-brief-review h3 { margin-block: 8px; font-size: 18px; letter-spacing: -.025em; }
+.rukh-task-brief-review .rukh-steer-form { padding: clamp(12px, 2vw, 22px); gap: 14px; border-radius: 18px; }
+.rukh-task-brief-review label, .rw-languages legend { font-size: 13px; color: var(--rukh-text); font-weight: 550; }
+.rukh-task-brief-review .rukh-steer-form textarea { margin-top: 6px; font-size: 14px; font-weight: 400; }
+.rukh-task-brief-review small, .rukh-task-memory-preview { font-size: 12px; color: var(--rukh-muted); line-height: 1.55; }
+.rw-context summary, .rw-languages summary { font-size: 13px; padding-block: 8px; cursor: pointer; }
+.rw-context label { display: flex; gap: 8px; padding-block: 5px; align-items: baseline; flex-wrap: wrap; }
+.rw-context label span { flex: 1; min-width: 0; }
+.rw-languages { border: 0; margin: 0; padding: 0; min-width: 0; }
+.rw-languages label { display: grid; grid-template-columns: minmax(0,1fr) minmax(94px, 35%); align-items: center; gap: 10px; margin: 8px 0; }
+.rw-languages input { min-width: 0; width: 100%; padding: 8px 10px; color: var(--rukh-text); background: var(--rukh-surface-soft); font-size: 14px; border: 1px solid var(--rukh-border); border-radius: 8px; }
+.rukh-task-brief-review form > button { justify-self: start; background: var(--rukh-accent); color: var(--rukh-bg); min-height: 44px; padding: 10px 18px; border-radius: 12px; border: 0; cursor: pointer; }
+.rukh-task-brief-review form > button:disabled { opacity: .55; cursor: default; }
+.rukh-chat-turn :is(code, pre, time, a, bdi) { unicode-bidi: isolate; }
+.rukh-chat-turn :is(code, pre) { direction: ltr; }
+@media (max-width: 600px) {
+  .rukh-task-brief-review .rukh-steer-form textarea, .rw-languages input { font-size: 16px; }
+  .rukh-task-brief-review form > button { width: 100%; }
+  .rukh-cw-chat .rukh-project-chat-context { max-height: 16dvh; overflow: auto; }
+}

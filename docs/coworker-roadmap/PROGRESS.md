@@ -1,3 +1,13 @@
+## 13 December 2026 — CW-07 / CW-08 reply handoff and multilingual review
+
+`feat/review-chat-handoffs` on #1092 at `10861e5e46d4e53a1bdb9ed95daafadb87af4f70`.
+Reconcile uncertain replies and confirmations, scope the selected answer to bounded proposal
+context and support independent deliverable languages without changing legacy brief digests.
+Fixed an unused mobile grid row after the 40px timeline failed a new readability assertion.
+124 backend, 393 web and 4 standalone tests passed with no skips. Both builds and 6 synthetic
+Chromium viewports passed. Exact head and checks on the draft. No staging, promotion or activation.
+Revert this PR for rollback. Next verify private artifact follow-ups and worker interruption.
+
 ## 13 December 2026 — CW-07 unified Chat and Work composer
 
 Branch `feat/unified-chat-work` from `7ea22d9146445ea70fe3dbb3ddb7992354bb3f3d`.

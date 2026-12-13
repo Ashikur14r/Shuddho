@@ -894,3 +894,118 @@ test("disabled Work and unsupported Chat require an explicit alternative, Save o
     assert.equal(data.calls.dispatches, 0);
   }, data);
 });
+
+function handoffFixture() {
+  const data = fixture();
+  const items: ConversationMessageRecord[] = [1, 2].map(sequence => ({
+    id: "m" + sequence, sequence, text: "Meeting " + sequence, conversation_id: record.id, created_at: timestamp,
+    assistant_reply: { state: "completed", text: "Nadia Rahman · BDT 48,500 · 17 December 2026" },
+    selected_sources: [], resource_links: [],
+  }));
+  const proposals: string[] = [];
+  const previews: unknown[] = [];
+  const brief = { objective: "Write the decision report", deliverables: ["Report", "Team email"],
+    relevant_message_ids: ["m1", "m2"], constraints: ["Do not send"], source_ids: [],
+    output_language: "auto", interaction_language: "bn", source_languages: ["en"], timezone: "Asia/Dhaka",
+    deliverable_languages: { Report: "bn", "Team email": "en" } };
+  Object.assign(data.client, {
+    runtimeManifest: async () => ({ capabilities: { conversation_replies: true, agent_runtime: true, runtime_v3: true } }),
+    conversations: async () => ({ items: [{ ...record, message_sequence: items.length }] }),
+    conversationHistory: async () => ({ items: [...items] }),
+    appendConversationMessage: async (id: string, text: string, key: string) => {
+      data.calls.messages.push({ id, text, key });
+      const item = { ...items[0], text, sequence: items.length + 1, id: "m" + (items.length + 1), assistant_reply: null };
+      items.push(item);
+      return item;
+    },
+    proposeConversationTaskBrief: async (_id: string, message: string) => {
+      proposals.push(message);
+      return { state: "ready", brief, canonical_digest: "old-digest" };
+    },
+    previewConversationTaskBrief: async (...args: Parameters<CoworkerClient["previewConversationTaskBrief"]>) => {
+      previews.push(args[3]);
+      return { state: "ready", brief: args[3], canonical_digest: "new-digest" };
+    },
+  });
+  return { data, items, proposals, previews, brief };
+}
+
+test("Turn into work reuses latest, preserves independent languages on rename, invalidates the digest", async () => {
+  const { data, proposals, previews, brief } = handoffFixture();
+  await mount(async tree => {
+    await act(async () => tree.root.findAllByProps({ "aria-label": "Turn into work" })[1].props.onClick());
+    assert.deepEqual(proposals, ["m2"]);
+    assert.equal(data.calls.messages.length, 0);
+    const form = tree.root.findByProps({ "aria-label": "Review task brief" }).findByType("form");
+    const rename = (value: string) => act(async () => form.findByProps({ "aria-label": "Task deliverables" }).props.onChange({ target: { value } }));
+    await rename("Report\nReport");
+    assert.equal(form.findByType("button").props.disabled, true);
+    await rename("Report\nLetter");
+    await act(async () => form.findByProps({ "aria-label": "Language for Letter" }).props.onChange({ target: { value: "ar" } }));
+    await act(async () => form.props.onSubmit({ preventDefault() {} }));
+    assert.deepEqual(previews, [{ ...brief, deliverables: ["Report", "Letter"], deliverable_languages: { Report: "bn", Letter: "ar" } }]);
+    assert.equal(data.calls.dispatches, 0);
+  }, data);
+});
+
+test("older answers require one user follow-up, never another reply or silently starting work", async () => {
+  const { data, proposals } = handoffFixture();
+  await mount(async tree => {
+    await act(async () => tree.root.findAllByProps({ "aria-label": "Turn into work" })[0].props.onClick());
+    assert.equal(data.calls.messages.length, 0);
+    assert.equal(proposals.length, 0);
+    const instruction = "আগের রিপোর্টটা রেখো। শুধু ইমেইলটা আরবিতে লিখো।";
+    await send(tree, instruction);
+    assert.deepEqual(data.calls.messages.map(value => value.text), [instruction]);
+    assert.deepEqual(proposals, ["m3"]);
+    assert.equal(data.calls.dispatches, 0);
+  }, data);
+});
+
+test("reconnect reads the completed reply before asking the inference endpoint again", async () => {
+  const { data, items } = handoffFixture();
+  let inferences = 0;
+  Object.assign(data.client, { replyToConversationMessage: async () => { inferences++; throw new Error("Lost stream"); } });
+  await mount(async tree => {
+    await send(tree, "What was agreed?");
+    items[2].assistant_reply = { state: "completed", text: "Recovered from history" };
+    await act(async () => tree.root.findByProps({ "aria-label": "Retry AI reply" }).props.onClick());
+    assert.equal(inferences, 1);
+    assert.equal(data.calls.messages.length, 1);
+    assert.match(JSON.stringify(tree.toJSON()), /Recovered from history/);
+  }, data);
+});
+
+test("two simultaneous confirms with a lost acknowledgement recover one existing run", async () => {
+  const { data, items } = handoffFixture();
+  data.client.dispatchConversationMessage = async () => {
+    data.calls.dispatches++;
+    items[1].resource_links = [{ resource_type: "agent_run", resource_id: "existing" }];
+    throw new Error("Response lost");
+  };
+  await mount(async tree => {
+    await act(async () => tree.root.findAllByProps({ "aria-label": "Turn into work" })[1].props.onClick());
+    const form = tree.root.findByProps({ "aria-label": "Review task brief" }).findByType("form");
+    await act(async () => {
+      form.props.onSubmit({ preventDefault() {} });
+      form.props.onSubmit({ preventDefault() {} });
+    });
+    assert.equal(data.calls.dispatches, 1);
+    assert.equal(data.calls.messages.length, 0);
+    assert.deepEqual(data.calls.reads, ["existing"]);
+    assert.equal(tree.root.findAllByProps({ "aria-label": "Review task brief" }).length, 0);
+  }, data);
+});
+
+test("offline proposals preserve an editable objective without claiming approval", async () => {
+  const { data } = handoffFixture();
+  Object.assign(data.client, { proposeConversationTaskBrief: async () => { throw new Error("Offline"); } });
+  await mount(async tree => {
+    await act(async () => tree.root.findByProps({ "aria-label": "Work" }).props.onClick());
+    await send(tree, "Make the report");
+    const form = tree.root.findByProps({ "aria-label": "Review task brief" }).findByType("form");
+    assert.equal(form.findAllByType("textarea")[0].props.value, "Make the report");
+    assert.ok(form.findByType("button").children.includes("Validate task preview"));
+    assert.equal(data.calls.dispatches, 0);
+  }, data);
+});

@@ -3,6 +3,7 @@ import {
   CoworkerClient, WorkspaceError, type AssistantReply, type ConversationRecord,
   type ConversationMessageRecord, type ConversationActivityRecord, type WorkspaceManifest, type MemoryFact, type MemoryPin, type TaskBrief, type TaskBriefPreview, type ProjectDetail, CoworkerView,
 } from "./client";
+import BriefLanguages, { briefIssue, renameDeliverables } from "./BriefLanguages";
 import ConversationReply from "./ConversationReply";
 import ConversationRunStatus from "./ConversationRunStatus";
 import NavigationIcon from "./WorkspaceNavigationIcon";
@@ -95,10 +96,23 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
   const [title, setTitle] = useState("");
   const [draft, setDraft] = useState(initialDraft);
   const [working, setWorking] = useState(false);
+  const [referenceId, setReferenceId] = useState("");
+  const admitting = useRef(false);
   const [briefMessageId, setBriefMessageId] = useState("");
+  const [namesText, setNamesText] = useState("");
+  const [constraintsText, setConstraintsText] = useState("");
+  function showBrief(brief: TaskBrief) {
+    setNamesText(brief.deliverables.join("\n"));
+    setConstraintsText(brief.constraints.join("\n"));
+    setBriefDraft(brief);
+  }
   const [briefDraft, setBriefDraft] = useState<TaskBrief | null>(null);
   const [briefPreview, setBriefPreview] = useState<{ response: TaskBriefPreview; memorySelectionEnabled: boolean } | null>(null);
+  const reviewRef = useRef<HTMLElement | null>(null);
   const [briefQuestion, setBriefQuestion] = useState("");
+  useEffect(() => {
+    if (briefDraft || briefQuestion) reviewRef.current?.scrollIntoView?.({ block: "start" });
+  }, [briefMessageId, Boolean(briefDraft), briefQuestion]);
   const [steeringMessageId, setSteeringMessageId] = useState("");
   const [steeringDraft, setSteeringDraft] = useState("");
   const [error, setError] = useState("");
@@ -304,19 +318,21 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
   useEffect(() => () => { replyController.current?.abort(); }, [client, projectId]);
   useEffect(() => { setEditingTitle(false); setRenameDraft(""); }, [selected]);
 
+  const reference = messages.find(row => row.id === referenceId);
   const lastReply = messages[messages.length - 1]?.assistant_reply;
   useEffect(() => {
     const list = messageListRef.current;
     if (list && followLatest.current) list.scrollTop = list.scrollHeight;
   }, [messages.length, lastReply?.state, lastReply?.text, replyingId]);
 
-  async function askForReply(item: ConversationMessageRecord) {
+  async function askForReply(item: ConversationMessageRecord, reconcile = false) {
     followLatest.current = true;
     const id = item.conversation_id;
     const controller = new AbortController();
     replyController.current?.abort(); replyController.current = controller;
     setReplyingId(item.id); setReplyErrors(current => ({ ...current, [item.id]: "" }));
     const applyReply = (reply: AssistantReply) => {
+      if (item.selected_sources.length && reply.state === "generating") return;
       if (!controller.signal.aborted && selectedRef.current === id) {
         refreshOrder.current.invalidate();
         setMessages(current => current.map(message => message.id === item.id
@@ -324,10 +340,21 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
       }
     };
     try {
+      if (reconcile) {
+        const history = await client.conversationHistory(id, controller.signal);
+        if (controller.signal.aborted || selectedRef.current !== id) return;
+        const saved = history.items.find(row => row.id === item.id && row.sequence === item.sequence);
+        if (!saved) throw new Error("The original message is no longer available.");
+        if (saved.assistant_reply) { applyReply(saved.assistant_reply); return; }
+        if (history.items.at(-1)?.id !== item.id) throw new Error("Ask again in a new message.");
+      }
       const reply = typeof client.replyToConversationMessageStream === "function"
         ? await client.replyToConversationMessageStream(id, item.id, item.sequence, applyReply, controller.signal, projectId ?? undefined)
         : await client.replyToConversationMessage(id, item.id, item.sequence, controller.signal, projectId ?? undefined);
       applyReply(reply);
+      if (!controller.signal.aborted && reply.state === "generating") setReplyErrors(current => ({
+        ...current, [item.id]: "Connection interrupted. Checking the saved answer…",
+      }));
     } catch (cause) {
       if (!controller.signal.aborted && selectedRef.current === id)
         setReplyErrors(current => ({ ...current, [item.id]: cause instanceof Error ? cause.message : "Could not load the AI reply." }));
@@ -463,7 +490,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
   }
 
   function resetThread() {
-    clearReview();
+    clearReview(); setReferenceId("");
     setChoice(null);
     replyController.current?.abort();
     setReplyErrors({}); setSteeringMessageId(""); setSteeringDraft("");
@@ -522,7 +549,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
       onInitialDraftChange?.("");
       setSelectedSources([]);
       messageKey.current = null;
-      clearReview();
+      clearReview(); setReferenceId("");
       followLatest.current = true;
       if (savedMessage.id) {
         setMessages(current => [...current.filter(row => row.id !== savedMessage.id), savedMessage]);
@@ -533,7 +560,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
       });
       if (operation.signal.aborted || selectedRef.current !== conversationId) return;
       if (intent === "chat") await askForReply(savedMessage);
-      else if (intent === "work") await requestBrief(savedMessage);
+      else if (intent === "work") await requestBrief(savedMessage, referenceId || undefined);
       else setNotice("Message saved. Choose Start task when you are ready.");
     } catch (cause) {
       if (!operation.signal.aborted) setError(cause instanceof Error ? cause.message : "Message could not be saved.");
@@ -547,30 +574,60 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
     try { await requestBrief(item); } finally { setWorking(false); }
   }
 
-  async function requestBrief(item: ConversationMessageRecord) {
+  async function turnIntoWork(item: ConversationMessageRecord, reusable: boolean) {
+    if (composerDisabled || !workAvailable || item.assistant_reply?.state !== "completed") return;
+    const sources = [...new Set([...selectedSources, ...item.selected_sources.map(source => String(source.resource_id))])];
+    if (sources.length > 5) {
+      setError("Remove a file before adding this answer’s sources. You can select up to five.");
+      return;
+    }
+    setChoice("work"); clearReview(); setError(""); setNotice("");
+    setReferenceId(item.id);
+    setSelectedSources(sources);
+    if (reusable && !draft.trim() && !selectedSources.length) {
+      setWorking(true);
+      try { await requestBrief(item, item.id); } finally { setWorking(false); }
+    } else composerRef.current?.focus();
+  }
+
+  async function requestBrief(item: ConversationMessageRecord, referenceMessageId?: string) {
     const id = item.conversation_id;
     const signal = scope.current!.signal;
     if (signal.aborted || selectedRef.current !== id) return;
     setBriefMessageId(item.id); setBriefPreview(null); setBriefQuestion(""); setBriefDraft(null);
     try {
-      const suggestion = await client.proposeConversationTaskBrief(id, item.id, item.sequence, projectId, signal);
+      const suggestion = await client.proposeConversationTaskBrief(id, item.id, item.sequence, projectId, signal, referenceMessageId);
       if (signal.aborted || selectedRef.current !== id) return;
       if (suggestion.state === "needs_input") {
-        setChoice("work");
+        setChoice("work"); setReferenceId("");
+        setSelectedSources(item.selected_sources.map(source => String(source.resource_id)));
         setBriefQuestion(suggestion.question ?? "Please clarify the requested task.");
       } else {
-        setBriefDraft(suggestion.brief);
-        // Proposals never bind explicit memory selection, even if it is empty.
-        setBriefPreview({ response: suggestion, memorySelectionEnabled: false });
+        if (!suggestion.brief) throw new Error("No proposal was returned. Review the request manually.");
+        showBrief(suggestion.brief);
+        // A Work submission may validate the selected pins but never dispatch.
+        if (explicitMemory && (intent === "work" || referenceMessageId) && memorySelectionValid) {
+          try {
+            const bound = await client.previewConversationTaskBrief(
+              id, item.id, item.sequence, suggestion.brief, projectId, taskPins, signal);
+            if (signal.aborted || selectedRef.current !== id) return;
+            if (bound.state === "ready" && bound.brief) {
+              showBrief(bound.brief);
+              setBriefPreview({ response: bound, memorySelectionEnabled: true });
+            }
+          } catch (cause) {
+            if (!signal.aborted) setError(cause instanceof Error ? cause.message : "Validate the task before starting.");
+          }
+        } else setBriefPreview({ response: suggestion, memorySelectionEnabled: false });
       }
     } catch (cause) {
       if (signal.aborted || selectedRef.current !== id) return;
       setError(cause instanceof Error ? cause.message : "Task brief proposal failed.");
       if (cause instanceof WorkspaceError && [401, 403, 404, 409].includes(cause.status)) return;
       if (item.text.length > 4000) setNotice("The manual objective was shortened. Review the omitted text before starting.");
-      setBriefDraft({ objective: Array.from(item.text).slice(0, 4000).join(""), deliverables: ["Requested task output"],
+      showBrief({ objective: Array.from(item.text).slice(0, 4000).join(""), deliverables: ["Requested task output"],
         constraints: [], source_ids: item.selected_sources.map(source => String(source.resource_id)),
-        relevant_message_ids: [item.id], output_language: "auto" });
+        relevant_message_ids: referenceMessageId && referenceMessageId !== item.id ? [referenceMessageId, item.id] : [item.id], output_language: "auto" });
     }
   }
 
@@ -580,13 +637,17 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
   }
 
   async function previewBrief(item: ConversationMessageRecord) {
-    if (!selected || !briefDraft || working || !memorySelectionValid) return;
+    if (!selected || !briefDraft || working || !memorySelectionValid || briefIssue(briefDraft)) return;
+    const signal = scope.current!.signal;
     setWorking(true); setError("");
     try {
       const preview = await client.previewConversationTaskBrief(
         selected, item.id, item.sequence, briefDraft, projectId,
-        explicitMemory ? taskPins : undefined);
-      if (selectedRef.current === selected) setBriefPreview({ response: preview, memorySelectionEnabled: explicitMemory });
+        explicitMemory ? taskPins : undefined, signal);
+      if (signal.aborted || selectedRef.current !== selected) return;
+      if (preview.state !== "ready" || !preview.brief || !preview.canonical_digest) throw new Error("Review the updated task again.");
+      showBrief(preview.brief);
+      setBriefPreview({ response: preview, memorySelectionEnabled: explicitMemory });
     } catch (cause) {
       setBriefPreview(null);
       setError(cause instanceof Error ? cause.message : "Task brief could not be validated.");
@@ -604,21 +665,40 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
 
   async function dispatch(item: ConversationMessageRecord) {
     if (!selected || working || !briefDraft || !reviewedDigest
-      || briefMessageId !== item.id) return;
+      || admitting.current || briefIssue(briefDraft) || briefMessageId !== item.id) return;
+    const signal = scope.current!.signal;
+    admitting.current = true;
+    const admitted = () => {
+      clearReview(); setReferenceId(""); setSelectedSources([]); setSelectedMemoryPins([]);
+      setChoice(chatAvailable ? "chat" : "save");
+    };
     setWorking(true); setError(""); setNotice("");
     try {
       await client.dispatchConversationMessage(
         selected, item.id, item.sequence, projectId,
         explicitMemory ? taskPins : undefined,
         briefDraft, reviewedDigest);
-      setBriefMessageId(""); setBriefDraft(null); setBriefPreview(null);
-      setSelectedMemoryPins([]);
-      await reloadConversation(selected);
-      setNotice("Reviewed task started. Follow progress below or open Agent activity.");
+      if (signal.aborted || selectedRef.current !== selected) return;
+      admitted();
+      setNotice("Reviewed task started. You can keep chatting here.");
+      await reloadConversation(selected).catch(() => setNotice("Work started. Reconnecting to progress…"));
     } catch (cause) {
-      setBriefPreview(null);
-      setError(cause instanceof Error ? cause.message : "Agent admission was not accepted.");
-    } finally { setWorking(false); }
+      if (signal.aborted || selectedRef.current !== selected) return;
+      if (cause instanceof WorkspaceError && cause.status && cause.status >= 400 && cause.status < 500) {
+        setBriefPreview(null);
+        setError(cause.message + " Review and validate again before starting.");
+      } else {
+        // A lost response can follow a committed run. Reconcile its link first.
+        const latest = await client.conversationHistory(selected, signal).catch(() => null);
+        if (signal.aborted || selectedRef.current !== selected) return;
+        const accepted = latest?.items.find(row => row.id === item.id)?.resource_links.some(link => link.resource_type === "agent_run");
+        if (latest && accepted) {
+          refreshOrder.current.invalidate(); setMessages(latest.items);
+          admitted();
+          setNotice("Recovered the existing work. Check its progress below.");
+        } else setError("Could not verify admission. Check progress or retry the unchanged confirmation.");
+      }
+    } finally { admitting.current = false; setWorking(false); }
   }
 
   async function cancel(item: ConversationMessageRecord, run: ConversationActivityRecord) {
@@ -883,7 +963,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
               const activeRun = run && !["completed", "failed", "cancelled", "needs_input", "blocked"].includes(run.state);
               const canSteer = Boolean(activeRun && run?.runtime_version === 3
                 && ["queued", "planning", "running"].includes(run.state) && !run.cancel_requested);
-              const canDispatch = workAvailable && !linked && item.sequence === selectedConversation?.message_sequence;
+              const canDispatch = workAvailable && !linked && item.assistant_reply?.state !== "generating" && item.sequence === selectedConversation?.message_sequence;
               return <li className="rukh-message rukh-chat-turn" key={item.id}>
                 <div className="rukh-user-message">
                 <span className="rukh-message-author">You</span>
@@ -895,6 +975,10 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
                   {run && <span role="status">Agent {run.state}: {run.detail}</span>}
                 </div>
                 </div>
+                {(item.assistant_reply || replyingId === item.id || replyErrors[item.id]) && <ConversationReply reply={item.assistant_reply}
+                  pending={replyingId === item.id} error={replyErrors[item.id]} disabled={composerDisabled}
+                  grounded={item.selected_sources.length > 0} retry={() => { void askForReply(item, true); }}
+                  turnIntoWork={workAvailable ? () => turnIntoWork(item, canDispatch) : undefined} />}
                 {(activeRun || canDispatch || linked || chatAvailable) && <div className="rukh-message-actions">
                   {chatAvailable && !item.assistant_reply && item.sequence === selectedConversation?.message_sequence && <button type="button"
                     disabled={composerDisabled || (item.selected_sources.length > 0 &&
@@ -907,13 +991,13 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
                     {steeringMessageId === item.id ? "Close steering" : "Steer"}
                   </button>}
                   {activeRun && run && <button type="button" disabled={working} onClick={() => { void cancel(item, run); }}>Cancel Agent work</button>}
-                  {canDispatch && <button type="button" disabled={working} onClick={() => { void proposeBrief(item); }}>
+                  {canDispatch && <button type="button" disabled={working || Boolean(replyingId)} onClick={() => { void proposeBrief(item); }}>
                     {briefMessageId === item.id ? "Close task brief" : "Start task"}
                   </button>}
                   {linked && <button type="button" onClick={() => openAgent(linked.resource_id)}>View Agent run</button>}
                 </div>}
                 {canDispatch && memoryEnabled && <section className="rukh-task-memory-preview" aria-label="Task preview">
-                  <strong>Task preview · selected memories</strong>
+                  <details open={briefMessageId === item.id || selectedMemoryPins.length > 0}><summary>Task preview · selected memories ({selectedMemoryPins.length})</summary>
                   {selectedMemoryPins.length === 0 ? <p className="rukh-muted">No saved memory selected. This task will not use other saved facts.</p> :
                     <ul aria-label="Selected task memories">
                       {selectedMemoryPins.map(pin => {
@@ -926,33 +1010,35 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
                       })}
                     </ul>}
                   {!memorySelectionValid && <p role="alert">Selected memories changed or exceed the current limit. Review and reselect them before starting.</p>}
-                  <small>{selectedMemoryPins.length} of {maxSelectedMemoryFacts} selected. Only selected fact IDs and versions are admitted; saved facts can be edited or deleted below.</small>
+                  <small>{selectedMemoryPins.length} of {maxSelectedMemoryFacts} selected. Only selected fact IDs and versions are admitted; saved facts can be edited or deleted below.</small></details>
                 </section>}
-                {canDispatch && briefMessageId === item.id && <section className="rukh-task-brief-review" aria-label="Review task brief">
+                {canDispatch && briefMessageId === item.id && <section ref={reviewRef} className="rukh-task-brief-review" aria-label="Review task brief">
                   <h3>Review task before starting</h3>
+                  {!briefDraft && !briefQuestion && working && <p role="status">Preparing your brief…</p>}
                   {briefQuestion && <p role="status">{briefQuestion} Reply in the conversation to clarify.</p>}
                   {memoryEnabled === null && <p className="rukh-muted" role="status">Saved memory is not available yet. This task will use no saved memory.</p>}
-                  {briefDraft && <form className="rukh-steer-form" onSubmit={event => {
+                  {briefDraft && <form className="rukh-steer-form" onKeyDown={event => {
+                    if (event.key === "Enter" && event.target instanceof HTMLInputElement && !event.nativeEvent.isComposing) event.preventDefault();
+                  }} onSubmit={event => {
                     event.preventDefault();
                     if (reviewedDigest) void dispatch(item);
                     else void previewBrief(item);
                   }}>
                     <label>Task objective
-                      <textarea value={briefDraft.objective} maxLength={4000} rows={3} disabled={working}
+                      <textarea dir="auto" value={briefDraft.objective} maxLength={4000} rows={3} disabled={working}
                         onChange={event => editBrief({ objective: event.target.value })} />
                     </label>
                     <label>Constraints (one per line)
-                      <textarea aria-label="Task constraints" value={briefDraft.constraints.join("\n")} rows={3} disabled={working}
-                        onChange={event => editBrief({ constraints: event.target.value.split("\n").map(v => v.trim()).filter(Boolean) })} />
+                      <textarea dir="auto" aria-label="Task constraints" value={constraintsText} rows={3} disabled={working}
+                        onChange={event => { setConstraintsText(event.target.value); editBrief({ constraints: event.target.value.split("\n").map(v => v.trim()).filter(Boolean) }); }} />
                     </label>
                     <label>Deliverables (one per line)
-                      <textarea aria-label="Task deliverables" value={briefDraft.deliverables.join("\n")} rows={3} disabled={working}
-                        onChange={event => editBrief({ deliverables: event.target.value.split("\n").map(v => v.trim()).filter(Boolean) })} />
+                      <textarea dir="auto" aria-label="Task deliverables" value={namesText} rows={3} disabled={working}
+                        onChange={event => { setNamesText(event.target.value); editBrief(renameDeliverables(briefDraft, event.target.value)); }} />
                     </label>
-                    <label>Output language
-                      <input aria-label="Task output language" value={briefDraft.output_language} maxLength={35}
-                        disabled={working} onChange={event => editBrief({ output_language: event.target.value })} />
-                    </label>
+                    <BriefLanguages brief={briefDraft} edit={editBrief} disabled={working} />
+                    <details className="rw-context">
+                    <summary>Sources ({briefDraft.source_ids.length}) and referenced messages ({briefDraft.relevant_message_ids?.length ?? 1})</summary>
                     {Array.from(new Map(messages.flatMap(message => message.selected_sources)
                       .filter(source => typeof source.resource_id === "string")
                       .map(source => [String(source.resource_id), source])).values()).map(source => {
@@ -962,7 +1048,8 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
                             (!briefDraft.source_ids.includes(sourceId) && briefDraft.source_ids.length >= 5)}
                           onChange={event => editBrief({ source_ids: event.target.checked
                             ? [...briefDraft.source_ids, sourceId] : briefDraft.source_ids.filter(id => id !== sourceId) })} />
-                        {sourceLabel(source, manifest)}
+                        <bdi>{sourceLabel(source, manifest)}</bdi>
+                        <small>{source.version ? "Version " + String(source.version) : "Artifact"} · {String(source.sha256 ?? "").slice(0, 10)}</small>
                       </label>;
                     })}
                     {briefDraft.relevant_message_ids != null && <>
@@ -981,9 +1068,10 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
                           </label>;
                         })}
                     </>}
-                    {reviewedDigest && <p role="status">Validated preview: {reviewedDigest.slice(0, 12)}…</p>}
+                    {reviewedDigest && <small>Validated preview · {reviewedDigest.slice(0, 12)}…</small>}
+                    </details>
                     <small>Edits invalidate the preview. Sources are untrusted data; this does not approve external actions.</small>
-                    <button type="submit" disabled={working || !memorySelectionValid || !briefDraft.objective.trim() || briefDraft.deliverables.length === 0}>
+                    <button type="submit" disabled={working || !memorySelectionValid || !briefDraft.objective.trim() || Boolean(briefIssue(briefDraft))}>
                       {reviewedDigest ? "Confirm and start reviewed task" : "Validate task preview"}
                     </button>
                   </form>}
@@ -1000,14 +1088,17 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
                     <button type="submit" disabled={working || !steeringDraft.trim()}>Send instruction</button>
                   </div>
                 </form>}
-                {(item.assistant_reply || replyingId === item.id || replyErrors[item.id]) && <ConversationReply reply={item.assistant_reply}
-                  pending={replyingId === item.id} error={replyErrors[item.id]} disabled={composerDisabled} retry={() => { void askForReply(item); }} />}
                 {linked && <ConversationRunStatus client={client} runId={linked.resource_id}
                   eager={Boolean(activeRun) || item.id === latestRunMessageId} />}
               </li>;
             })}
           </ol>}
         <form className="rukh-message-composer" aria-label="Message composer" onSubmit={send}>
+          {reference && intent === "work" && <div className="rw-reference">
+            <span>Follow up on message {reference.sequence} · <bdi>{reference.text.slice(0, 72)}</bdi></span>
+            <button type="button" className="cw-text-button" disabled={composerDisabled}
+              onClick={() => { setReferenceId(""); clearReview(); }}>Remove reference</button>
+          </div>}
           {selectedSources.length > 0 && <ul className="rw-attachments" aria-label="Selected attachments">
             {selectedSources.map(resource_id => {
               const name = sourceLabel({ resource_id }, manifest);

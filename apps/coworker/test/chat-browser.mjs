@@ -57,6 +57,8 @@ try {
     await composer.press("Enter");
     await page.waitForFunction(() => document.querySelectorAll(".rukh-answer-text").length === 2);
     await composer.waitFor({ state: "visible" });
+    const timeline = await page.locator(".rukh-message-list").boundingBox();
+    assert.ok(timeline.height > height * .24, name + ": conversation timeline must have readable height");
     const afterReply = await page.locator(".rukh-message-composer").boundingBox();
     assert.ok(afterReply.y >= 0 && afterReply.y + afterReply.height <= height, `${name}: replies must not push composer below viewport`);
     assert.ok(await page.locator(".rukh-message-list").evaluate(list => list.scrollHeight - list.scrollTop - list.clientHeight < 96), `${name}: new reply is visible`);
