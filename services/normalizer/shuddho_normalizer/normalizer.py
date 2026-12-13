@@ -51,11 +51,14 @@ class NormalizedText:
         if start >= len(self.index_map):
             return len(self.original_text), len(self.original_text)
         mapped_start = self.index_map[max(start, 0)]
-        if end <= 0:
+        if end <= max(start, 0):
             return mapped_start, mapped_start
         if end - 1 >= len(self.index_map):
             return mapped_start, len(self.original_text)
         mapped_end = self.index_map[end - 1] + 1
+        # Normalization maps a Windows newline to the position of its CR.
+        if self.original_text.startswith("\r\n", mapped_end - 1):
+            mapped_end += 1
         return mapped_start, mapped_end
 
 
