@@ -1068,8 +1068,8 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
                           </label>;
                         })}
                     </>}
-                    {reviewedDigest && <small>Validated preview · {reviewedDigest.slice(0, 12)}…</small>}
                     </details>
+                    {reviewedDigest && <small>Validated preview: {reviewedDigest.slice(0, 12)}…</small>}
                     <small>Edits invalidate the preview. Sources are untrusted data; this does not approve external actions.</small>
                     <button type="submit" disabled={working || !memorySelectionValid || !briefDraft.objective.trim() || Boolean(briefIssue(briefDraft))}>
                       {reviewedDigest ? "Confirm and start reviewed task" : "Validate task preview"}
