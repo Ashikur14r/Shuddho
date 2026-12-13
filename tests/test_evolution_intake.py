@@ -242,3 +242,13 @@ def test_diagnosis_change_cannot_rewrite_or_lock_old_evidence(sessions, monkeypa
     monkeypatch.setattr(evolution_intake, "diagnose", lambda _: "revised")
     assert repo.get("alice", exp["id"]) == exp
     assert repo.cancel("alice", exp["id"])["state"] == "cancelled"
+
+
+@pytest.mark.parametrize(("case", "module", "test"), [
+    ("duplicate_occurrence", "automation_repository.py", "tests/test_automations.py::test_occurrence_dedupes_to_one_bounded_run_and_one_notification"),
+    ("wrong_tool", "agent_router.py", "tests/test_core_agent_eval_suite.py"),
+])
+def test_development_routes_target_exercised_code(sessions, case, module, test):
+    exp = admit(service(sessions), value={**signal(), "case_id": case})
+    assert exp["source_path"] == "services/coworker/" + module
+    assert exp["acceptance_test"] == test
