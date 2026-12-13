@@ -85,6 +85,7 @@ def deliver(*, publication: EvolutionPublication, handoff: Handoff, repository: 
     if claim.status in {"busy", "conflict"}:
         return claim
     number = observe()
+    _require(initial is None or number == initial, "Previously observed draft changed.")
     if claim.status == "published":
         _require(number == claim.pull_request_number, "Previously confirmed draft changed.")
     else:

@@ -159,6 +159,7 @@ class EvolutionPublication:
                     or state.get("claim_id") != claim_id or state.get("binding_sha256") != binding.digest()
                     or datetime.fromisoformat(state["lease_until"]) <= _now(now)):
                 raise _failure("evolution_publication_claim_conflict", "The draft claim is no longer current.")
+            state["submission_deadline"] = state["lease_until"]
             state.update(status="reconcile_required", lease_until=None, submitted_at=now.isoformat())
             return PublicationClaim("reconcile_required", claim_id)
 
