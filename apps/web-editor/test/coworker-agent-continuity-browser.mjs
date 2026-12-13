@@ -113,8 +113,19 @@ async function startReviewedTask(page, goal) {
     .fill("Keep the document concise.");
   assert.equal(await review.getByText(/^Validated preview:/).count(), 0,
     "Editing the brief must invalidate its previous digest.");
+  const previewResponse = page.waitForResponse(response => {
+    const url = new URL(response.url());
+    return url.origin === new URL(fixture).origin && url.pathname.endsWith("/task-brief/preview")
+      && response.request().method() === "POST";
+  });
   await review.getByRole("button", { name: "Validate task preview", exact: true }).click();
+  const preview = await previewResponse;
+  assert.equal(preview.ok(), true);
+  const { canonical_digest } = await preview.json();
+  assert.match(canonical_digest, /^[0-9a-f]{64}$/);
   await review.getByText(/^Validated preview: [0-9a-f]{12}…$/).waitFor();
+  assert.equal(await review.getByText(`Validated preview: ${canonical_digest.slice(0, 12)}…`, { exact: true }).isVisible(), true,
+    "The visible digest must match the reviewed server preview before confirmation.");
   const before = await getJson(page, "/runs");
   assert.equal(before.runs.filter(run => run.goal === goal).length, 0,
     "Reviewing a task must not admit an Agent run.");
@@ -148,6 +159,17 @@ export async function verifyConversationAgentContinuity(page) {
   };
   page.on("response", rememberTaskResponse);
   try {
+    // The previous chat mounted while v3 was off. Reopen it like a user after
+    // rollout and verify the authenticated capabilities before testing admission.
+    const [manifest] = await Promise.all([
+      page.waitForResponse(response => response.url() === new URL("/api/v1/runtime-manifest", fixture).href
+        && response.request().method() === "GET" && response.ok()),
+      page.reload(),
+    ]);
+    const { capabilities } = await manifest.json();
+    assert.equal(capabilities.agent_runtime, true);
+    assert.equal(capabilities.runtime_v3, true);
+
     // The visible "+" is decorative; aria-label defines the accessible name.
     const newChatButton = page.getByRole("button", { name: "New chat", exact: true });
     await newChatButton.waitFor();

@@ -1,0 +1,253 @@
+"""Trusted-host integration, including a lost reply after a draft was accepted."""
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from datetime import timedelta
+from uuid import uuid4
+
+import pytest
+
+pytest.importorskip("sqlalchemy")
+from scripts.evolution_pr_handoff import Candidate, FileChange, PullRequest, Review, candidate_sha256, prepare_handoff
+from services.coworker.evolution_intake import EvolutionIntake
+from services.coworker.errors import CoworkerError
+from tests.test_evolution_intake import sessions, admit, signal
+from tests.test_evolution_publication import NOW, publisher
+
+
+class Host:
+    def __init__(self, sessions):
+        from scripts.evolution_draft_delivery import Snapshot
+        self.sessions = sessions
+        self.intake = EvolutionIntake(sessions, enabled=True)
+        exp = admit(self.intake, value=signal())
+        self.eid, self.cid = exp["id"], str(uuid4())
+        self.intake.register_candidate("alice", self.eid, self.cid, "1" * 64, exp["baseline"])
+        for i, state in enumerate(("coding", "testing", "evaluation_pending", "evaluation_passed", "review_pending")):
+            self.intake.checkpoint("alice", self.eid, self.cid, i, state, str(i + 1) * 64)
+        self.path = exp["source_path"]
+        c = Candidate("alice", "project", self.eid, self.cid, 123, "main", "a" * 40, "b" * 40,
+                      "1" * 64, "4" * 64, "generator", (FileChange(self.path, "2" * 64, "3" * 64),))
+        self.review = Review("independent", candidate_sha256(c), "approve", NOW + timedelta(minutes=10))
+        self.handoff = prepare_handoff(c, self.review, permitted_paths=(self.path,), observed_changes=c.changes,
+                                       observed_parent_sha=c.base_sha, now=NOW)
+        self.repo = "rumman52/Shuddho"
+        self.snapshot = Snapshot(self.repo, 123, c.base_sha, c.head_sha, c.base_sha, c.changes, ())
+        self.draft = PullRequest(87, 123, 123, "main", self.handoff.branch, c.head_sha, "open", True, False)
+        self.writes = []
+        self.reads = 0
+
+    def read(self):
+        self.reads += 1
+        return self.snapshot
+
+    def create(self, request):
+        assert request == self.handoff
+        self.writes.append(request)
+        self.snapshot = replace(self.snapshot, pull_requests=(self.draft,))
+
+    def run(self, **changes):
+        from scripts.evolution_draft_delivery import deliver
+        args = dict(publication=publisher(self.sessions), handoff=self.handoff, repository=self.repo,
+                    permitted_paths=(self.path,), read=self.read, create_draft=self.create,
+                    authorized=lambda h: h == self.handoff, clock=lambda: NOW)
+        args.update(changes)
+        return deliver(**args)
+
+
+def test_confirmed_draft_is_idempotent_after_lost_reply_and_restart(sessions):
+    host = Host(sessions)
+    def lost(h):
+        host.create(h)
+        raise TimeoutError
+    assert host.run(create_draft=lost).pull_request_number == 87
+    assert host.run().status == "published"
+    assert len(host.writes) == 1
+    assert host.intake.get("alice", host.eid)["state"] == "pr_opened"
+
+
+def test_ambiguous_absence_stays_uncertain_until_matching_readback(sessions):
+    host = Host(sessions)
+    def lost(h):
+        host.writes.append(h)
+        raise TimeoutError
+    assert host.run(create_draft=lost).status == "reconcile_required"
+    assert host.run().status == "reconcile_required"
+    host.snapshot = replace(host.snapshot, pull_requests=(host.draft,))
+    assert host.run().status == "published"
+    assert len(host.writes) == 1
+
+
+@pytest.mark.parametrize("fault", ["head", "base", "parent", "repository", "inventory", "unknown", "closed", "extra"])
+def test_changed_second_read_or_incomplete_inventory_stops_before_write(sessions, fault):
+    host = Host(sessions)
+    def drift():
+        current = host.read()
+        if host.reads == 1:
+            return current
+        return replace(current, **{
+            "head": {"branch_sha": "d" * 40}, "base": {"base_sha": "e" * 40},
+            "parent": {"parent_sha": None}, "repository": {"repository_id": 124},
+            "inventory": {"changes": ()}, "unknown": {"pull_requests": None},
+            "closed": {"pull_requests": (replace(host.draft, state="closed"),)},
+            "extra": {"pull_requests": (host.draft, host.draft)},
+        }[fault])
+    with pytest.raises((CoworkerError, ValueError)):
+        host.run(read=drift)
+    assert not host.writes
+
+
+def test_default_off_revocation_expiry_and_cancellation_prevent_submission(sessions):
+    from scripts.evolution_publication import EvolutionPublication
+    host = Host(sessions)
+    with pytest.raises(CoworkerError):
+        host.run(publication=EvolutionPublication(sessions))
+    assert host.reads == 0
+    with pytest.raises(ValueError):
+        host.run(authorized=lambda h: False)
+    with pytest.raises(ValueError):
+        host.run(clock=lambda: host.review.expires_at)
+    def cancel():
+        snapshot = host.read()
+        host.intake.cancel("alice", host.eid)
+        return snapshot
+    with pytest.raises(CoworkerError):
+        host.run(read=cancel)
+    assert not host.writes
+
+
+def test_simultaneous_delivery_never_creates_two_drafts(sessions):
+    host = Host(sessions)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda _: host.run(), range(4)))
+    assert len(host.writes) == 1
+    assert any(result.status == "published" for result in results)
+
+
+def test_preexisting_draft_is_adopted_without_create(sessions):
+    host = Host(sessions)
+    host.snapshot = replace(host.snapshot, pull_requests=(host.draft,))
+    assert host.run().pull_request_number == 87
+    assert host.writes == []
+
+
+@pytest.mark.parametrize("field", ["base_sha", "evaluation_sha256", "patch_sha256"])
+def test_valid_review_for_unrelated_experiment_cannot_publish(sessions, field):
+    host = Host(sessions)
+    c = replace(host.handoff.candidate, **{field: "6" * (40 if field == "base_sha" else 64)})
+    r = replace(host.review, candidate_sha256=candidate_sha256(c))
+    host.handoff = prepare_handoff(c, r, permitted_paths=(host.path,), observed_changes=c.changes,
+                                   observed_parent_sha=c.base_sha, now=NOW)
+    host.snapshot = replace(host.snapshot, base_sha=c.base_sha, parent_sha=c.base_sha)
+    with pytest.raises((CoworkerError, ValueError)):
+        host.run()
+    assert not host.writes
+
+
+def ci_failure(host, **changes):
+    from scripts.evolution_ci_feedback import CIObservation
+    return replace(CIObservation("technical_failed", host.handoff.candidate_sha256, 87, "d" * 40,
+                                 401, 2, "failure", ("coworker",)), **changes)
+
+
+def feedback(host, item):
+    from scripts.evolution_draft_delivery import record_feedback
+    return record_feedback(intake=host.intake, handoff=host.handoff, read_current=lambda: item,
+                              trusted_reviewers=("maintainer",))
+
+
+def test_verified_ci_failure_requests_one_correction_and_no_automatic_edit(sessions):
+    host = Host(sessions)
+    host.run()
+    item = ci_failure(host)
+    assert feedback(host, item) == feedback(host, item) == "correction_pending"
+    exp = host.intake.get("alice", host.eid)
+    assert [e["state"] for e in exp["candidates"][0]["history"]][-2:] == ["ci_failed", "correction_pending"]
+    assert len(exp["candidates"]) == len(host.writes) == 1
+    with pytest.raises(CoworkerError):
+        feedback(host, replace(item, run_attempt=3))
+
+
+@pytest.mark.parametrize("change", [
+    {"failed_jobs": ("governance-audit",)}, {"failed_jobs": ()}, {"run_attempt": True},
+    {"pull_request_number": 88}, {"candidate_sha256": "9" * 64}, {"workflow_conclusion": "success"},
+    {"status": "inconclusive"}, {"merge_sha": None}, {"status": "pending"}, {"release_authorized": True},
+])
+def test_governance_or_unverified_outcome_cannot_start_a_repair(sessions, change):
+    host = Host(sessions)
+    host.run()
+    with pytest.raises(ValueError):
+        feedback(host, ci_failure(host, **change))
+    assert host.intake.get("alice", host.eid)["state"] == "pr_opened"
+
+
+def test_review_is_current_trusted_scoped_and_stored_by_digest_only(sessions):
+    from scripts.evolution_draft_delivery import ReviewFinding
+    host = Host(sessions)
+    host.run()
+    item = ReviewFinding(123, 87, 42, host.handoff.candidate.head_sha, "maintainer", host.path,
+                         "changes_requested", "f" * 64)
+    for change in (dict(repository_id=789), dict(number=12), dict(reviewer="generator"),
+                   dict(reviewer="unknown"), dict(path="other.py"), dict(head_sha="f" * 40),
+                   dict(decision="approved"), dict(comment_sha256="untrusted comment")):
+        with pytest.raises(ValueError):
+            feedback(host, replace(item, **change))
+    assert feedback(host, item) == feedback(host, item) == "correction_pending"
+    history = host.intake.get("alice", host.eid)["candidates"][0]["history"]
+    assert "maintainer" not in str(history)
+    assert "f" * 64 not in str(history)
+
+
+def test_changed_authorization_after_read_cannot_send(sessions):
+    host = Host(sessions)
+    with pytest.raises(ValueError):
+        host.run(authorized=lambda h: host.reads < 2)
+    assert not host.writes
+
+
+def test_post_failure_readback_outage_is_recoverable_without_another_send(sessions):
+    host = Host(sessions)
+    def read():
+        if host.reads == 2:
+            raise TimeoutError
+        return host.read()
+    with pytest.raises(TimeoutError):
+        host.run(read=read)
+    assert host.run().status == "published"
+    assert len(host.writes) == 1
+
+
+def test_passing_ci_stops_at_human_review_and_only_completed_work_becomes_a_lesson(sessions):
+    host = Host(sessions)
+    host.run()
+    passed = ci_failure(host, status="technical_passed", failed_jobs=(), workflow_conclusion="success")
+    with pytest.raises(ValueError):
+        feedback(host, replace(passed, workflow_conclusion="failure"))
+    assert feedback(host, passed) == feedback(host, passed) == "awaiting_human_approval"
+    from scripts.evolution_draft_delivery import completed_lesson
+    ids = "alice", host.eid, host.cid
+    with pytest.raises(ValueError):
+        completed_lesson(host.intake, *ids)
+    host.intake.checkpoint(*ids, 8, "approved", "8" * 64)
+    with pytest.raises(ValueError):
+        completed_lesson(host.intake, *ids)
+    host.intake.checkpoint(*ids, 9, "completed", "9" * 64)
+    lesson = completed_lesson(EvolutionIntake(sessions, enabled=True), *ids)
+    assert lesson["case_id"] == "normalized_span"
+    assert lesson["patch_sha256"] == "1" * 64 and lesson["evaluation_sha256"] == "4" * 64
+    assert lesson["outcome_sha256"] == "9" * 64 and lesson["pull_request_number"] == 87
+    assert "publication" not in lesson and "owner" not in lesson
+    with pytest.raises(CoworkerError):
+        completed_lesson(host.intake, "bob", host.eid, host.cid)
+
+
+def test_exact_feedback_after_green_ci_returns_to_bounded_correction(sessions):
+    host = Host(sessions)
+    host.run()
+    passed = ci_failure(host, status="technical_passed", failed_jobs=(), workflow_conclusion="success")
+    assert feedback(host, passed) == "awaiting_human_approval"
+    from scripts.evolution_draft_delivery import ReviewFinding
+    finding = ReviewFinding(123, 87, 42, host.handoff.candidate.head_sha, "maintainer", host.path,
+                            "changes_requested", "e" * 64)
+    assert feedback(host, finding) == feedback(host, finding) == "correction_pending"
+    with pytest.raises(CoworkerError):
+        feedback(host, replace(finding, comment_id=43))
