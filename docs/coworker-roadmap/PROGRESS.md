@@ -1,3 +1,24 @@
+## 13 December 2026 — CW-07 / CW-08 reply handoff and multilingual review
+
+`feat/review-chat-handoffs` on #1092 at `10861e5e46d4e53a1bdb9ed95daafadb87af4f70`.
+Reconcile uncertain replies and confirmations, scope the selected answer to bounded proposal
+context and support independent deliverable languages without changing legacy brief digests.
+Fixed an unused mobile grid row after the 40px timeline failed a new readability assertion.
+124 backend, 393 web and 4 standalone tests passed with no skips. Both builds and 6 synthetic
+Chromium viewports passed. Exact head and checks on the draft. No staging, promotion or activation.
+Revert this PR for rollback. Next verify private artifact follow-ups and worker interruption.
+
+## 13 December 2026 — CW-07 unified Chat and Work composer
+
+Branch `feat/unified-chat-work` from `7ea22d9146445ea70fe3dbb3ddb7992354bb3f3d`.
+One conversation and one explicit submission intent. First Work in a project binds the accepted
+turn to a proposal. No implicit dispatch. Keep signed-in drafts out of public entry storage.
+The missing mode and account-switch tests failed before the fixes. Locally 388 web tests,
+4 standalone tests, both builds and six synthetic browser viewports passed. No skips.
+Existing conversation, reply and Runtime v3 gates apply. No activation or deployment.
+Revert the PR to roll back. Next connect answer handoff, multilingual review and private results.
+Published head and CI are tracked on the draft. Staging and production remain unqualified.
+
 ## 12 December 2026 — EV-05 exact draft CI feedback observation
 
 Base `7ea22d9146445ea70fe3dbb3ddb7992354bb3f3d` (merged #1083). Add a one-shot default-off trusted-host read adapter over the reviewed Handoff, existing exact-PR CI selector and CI scope rules. Bind repository, base/head/test-merge SHA, run and attempt, and complete unique jobs; reread the selected run and draft before returning. Report technical failure separately from governance/review outcomes; no correction or release authority. Test-first local RED 22 failures for missing adapter; GREEN 22 passed; combined exact copied handoff regressions 60 passed, zero skips, Python 3.13.5. Four dependency blobs and existing handoff test blob matched main. Full Git checkout blocked by DNS; no full repository suite or live Evolution credential/worker qualification. Actual historical PR #1083 API readbacks confirmed attempt/job identity fields; seven jobs succeeded, governance audit skipped. Independent review and exact-head CI pending. EV-01/02 experiment persistence remains in #1084; authenticated intake, durable claim, separate publisher and bounded correction integration remain incomplete. No runtime registration, feature activation or deployment. Rollback: revert this bounded PR.
