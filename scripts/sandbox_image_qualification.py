@@ -372,12 +372,17 @@ try:
     stdio_passed = run_stdio('stdio-bilingual-oracle-separated', stdio_bilingual_source, stdio_cases,
                              entrypoint='src/main.py', extra_files=stdio_bilingual_files)
     # Additional controlled trials reuse the exact same supervised runner and cleanup checks.
+    import sandbox_entrypoint
+    for resource in ("evolution_fly_trial.py", "evolution_repair.py", "fixtures/normalized_span.txt",
+                     "fixtures/failure_unclassified.txt"):
+        sandbox_entrypoint._root_owned_regular(Path("/worker") / resource)
     import evolution_fly_trial
     evolution_trials = {}
     for case in ("normalized_span", "failure_unclassified"):
         original = Path("/worker/fixtures", case + ".txt").read_bytes()
         trial = evolution_fly_trial.run_trial(case, original, run_stdio, active=lambda: True)
-        assert trial["outcome"] in {"functional_improvement", "already_passing"}, trial
+        # Changed upstream sources require a newly reviewed pin. Never run a stale template.
+        assert trial["outcome"] in {"functional_improvement", "source_drift"}, trial
         if trial["outcome"] == "functional_improvement":
             evolution_fly_trial.verified_proposal(case, original, trial)
         evolution_trials[case] = trial

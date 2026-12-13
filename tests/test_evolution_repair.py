@@ -78,3 +78,141 @@ def test_unchanged_or_forged_reports_are_not_promotable():
     for report in ({"outcome": "already_passing"}, {"outcome": "functional_improvement", "attempts": []}):
         with pytest.raises(ValueError):
             trial.verified_proposal("normalized_span", source, report)
+
+
+def test_drift_does_not_execute_or_select_an_unapproved_blob():
+    from scripts import evolution_fly_trial as trial
+    result = trial.run_trial("normalized_span", b"changed", lambda *a, **kw: pytest.fail("executed"),
+                             active=lambda: True)
+    assert result["outcome"] == "source_drift" and result["publication_authorized"] is False
+    with pytest.raises(ValueError):
+        trial.verified_proposal("normalized_span", b"changed", result)
+
+
+def _synthetic_runner(name, driver, cases, *, extra_files):
+    # Controlled validator unit tests only. No claim of process isolation.
+    from scripts import evolution_fly_trial as trial
+    from scripts import fly_stdio_profile as stdio
+    case, step = name.split("-")
+    target = repair.TARGETS[case]
+    failed = {"base": target.first, "1": target.remaining, "2": ()}[step]
+    plan, files, snapshot = trial._plan(trial.SUITES[case], extra_files["target.py"])
+    rows = []
+    for item in cases:
+        ok = item["id"] not in failed
+        body = item["expected_stdout"].encode() if ok else b"wrong"
+        rows.append({"id": item["id"], "passed": ok, "exit_code": 0, "elapsed_ms": 1,
+                     "stdout_sha256": sha256(body).hexdigest(), "stdout_bytes": len(body),
+                     "stderr_sha256": sha256(b"").hexdigest(), "stderr_bytes": 0})
+    receipt = {"version": 2, "profile": stdio.PROFILE, "tests_run": 5, "declared_cases": 5,
+               "attempt": 1, "cases": rows, "errors": 0, "skipped": 0, "failures": len(failed),
+               "outcome": "failed" if failed else "passed", "snapshot_sha256": snapshot,
+               **{key: plan[key] for key in ("case_manifest_path", "case_manifest_sha256", "plan_sha256", "entrypoint")}}
+    return {"execution_id": name, "cleanup": "verified", "attempt": 1,
+            "snapshot": {"sha256": snapshot, "files": files},
+            "completion": {"executor_contract": stdio.EXECUTOR_CONTRACT, "repository_test": receipt,
+                           "exit_code": int(bool(failed)), "elapsed_ms": 6, "sandbox_destroyed": True,
+                           "network_isolated": True, "filesystem_isolated": True, "environment_sanitized": True}}
+
+
+@pytest.mark.parametrize("case", ["normalized_span", "failure_unclassified"])
+def test_review_recomputes_receipts_and_rejects_tampering(case):
+    from copy import deepcopy
+    from scripts import evolution_fly_trial as trial
+    target = repair.TARGETS[case]
+    data = (ROOT / target.path).read_bytes()
+    if sha256(data).hexdigest() != target.sha256:
+        assert trial.run_trial(case, data, _synthetic_runner, active=lambda: True)["outcome"] == "source_drift"
+        return
+    report = trial.run_trial(case, data, _synthetic_runner, active=lambda: True)
+    assert trial.verified_proposal(case, data, report).attempt == 2
+    for field, value in (("scope", "production"), ("publication_authorized", True)):
+        with pytest.raises(ValueError):
+            trial.verified_proposal(case, data, {**report, field: value})
+    for field, value in (("patch_sha256", "a" * 64), ("isolation", {}), ("snapshot_sha256", "b" * 64)):
+        changed = deepcopy(report)
+        changed["attempts"][0][field] = value
+        with pytest.raises(ValueError):
+            trial.verified_proposal(case, data, changed)
+
+
+def test_review_branch_is_exact_resumable_and_owner_scoped(tmp_path):
+    import subprocess
+    pytest.importorskip("sqlalchemy")
+    from scripts import evolution_fly_trial as trial
+    from scripts import evolution_review as review
+    from services.coworker.database import session_factory
+    from services.coworker.models import Account
+    from services.coworker.evolution_intake import EvolutionExperiment, EvolutionIntake, approval_digest
+    from services.coworker.errors import CoworkerError
+
+    case = "normalized_span"
+    target = repair.TARGETS[case]
+    data = (ROOT / target.path).read_bytes()
+    if sha256(data).hexdigest() != target.sha256:
+        assert trial.run_trial(case, data, _synthetic_runner, active=lambda: True)["outcome"] == "source_drift"
+        return
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=repo).decode().strip()
+
+    git("init", "-q")
+    (repo / target.path).parent.mkdir(parents=True)
+    (repo / target.path).write_bytes(data)
+    git("add", target.path)
+    git("-c", "user.email=dev@example.invalid", "-c", "user.name=Test", "commit", "-qm", "base")
+    base = git("rev-parse", "HEAD")
+    sessions = session_factory(f"sqlite:///{tmp_path / 'experiment.db'}")
+    Account.__table__.create(sessions.kw["bind"])
+    EvolutionExperiment.__table__.create(sessions.kw["bind"])
+    with sessions.begin() as db:
+        db.add(Account(id="alice", issuer="test", subject="alice"))
+    intake = EvolutionIntake(sessions, enabled=True)
+    report = trial.run_trial(case, data, _synthetic_runner, active=lambda: True)
+    signal = review.observation(repo, base, report)
+    args = dict(repository=repo, revision=base, owner="alice", intake=intake, report=report,
+                approved_digest=approval_digest("alice", signal))
+    with pytest.raises(CoworkerError):
+        review.prepare(**{**args, "owner": "bob"})
+    with pytest.raises(ValueError):
+        review.prepare(**{**args, "revision": "main"})
+    with pytest.raises(ValueError):
+        review.prepare(**{**args, "report": {**report, "scope": "production"}})
+    with pytest.raises(InterruptedError):
+        review.prepare(**args, active=lambda: False)
+    from copy import deepcopy
+    mutable = deepcopy(report)
+    checks = 0
+
+    def active():
+        nonlocal checks
+        checks += 1
+        if checks == 2:
+            mutable["attempts"][0]["patch_sha256"] = "c" * 64
+        return True
+
+    result = review.prepare(**{**args, "report": mutable}, active=active)
+    assert result == review.prepare(**args)
+    assert result["state"] == "review_pending"
+    assert git("rev-parse", "HEAD") == base and git("status", "--porcelain") == ""
+    assert git("rev-parse", result["branch"] + "^") == base
+    assert set(git("diff", "--name-only", base, result["head_sha"]).splitlines()) == {target.path, target.test_path}
+    assert len(git("worktree", "list").splitlines()) == 1
+    experiment = intake.get("alice", result["experiment_id"])
+    assert [c["state"] for c in experiment["candidates"]] == ["repairing", "review_pending"]
+    other = git("-c", "user.email=other@example.invalid", "-c", "user.name=Other", "commit-tree",
+                git("rev-parse", result["head_sha"] + "^{tree}"), "-p", base, "-m", "unreviewed")
+    git("update-ref", "refs/heads/" + result["branch"], other)
+    with pytest.raises(ValueError):
+        review.prepare(**args)
+    git("update-ref", "-d", "refs/heads/" + result["branch"])
+    assert review.prepare(**args) == result
+    git("update-ref", "refs/heads/" + result["branch"], base)
+    with pytest.raises(ValueError):
+        review.prepare(**args)
+    intake.cancel("alice", result["experiment_id"])
+    with pytest.raises(CoworkerError):
+        review.prepare(**args)
+    sessions.kw["bind"].dispose()

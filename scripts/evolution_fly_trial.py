@@ -66,6 +66,11 @@ def _plan(suite, source):
     return plan, expected, sha256(stdio.canonical_bytes(snapshot)).hexdigest()
 
 
+_ISOLATION = {"executor_contract": stdio.EXECUTOR_CONTRACT, "sandbox_destroyed": True,
+              "network_isolated": True, "filesystem_isolated": True,
+              "environment_sanitized": True, "cleanup": "verified"}
+
+
 def _observe(name, suite, source, run_stdio):
     result = run_stdio(name, suite.driver, suite.cases, extra_files={"target.py": source})
     completion = result["completion"]
@@ -80,7 +85,8 @@ def _observe(name, suite, source, run_stdio):
     receipt = stdio.validate_stdio_receipt(completion["repository_test"], plan, snapshot["sha256"], 1, 65536)
     if receipt["errors"] or completion["exit_code"] != int(bool(receipt["failures"])):
         raise ValueError("Execution errors are not functional evidence.")
-    return {"source_sha256": sha256(source).hexdigest(), "snapshot_sha256": snapshot["sha256"],
+    isolation = {key: completion[key] if key != "cleanup" else result[key] for key in _ISOLATION}
+    return {"isolation": isolation, "source_sha256": sha256(source).hexdigest(), "snapshot_sha256": snapshot["sha256"],
             "receipt_sha256": sha256(stdio.canonical_bytes(receipt)).hexdigest(),
             "receipt": receipt, "elapsed_ms": completion["elapsed_ms"],
             "failed": [row["id"] for row in receipt["cases"] if not row["passed"]]}
@@ -91,6 +97,9 @@ def run_trial(case: str, original: bytes, run_stdio, *, active) -> dict:
     suite = SUITES[case]
     if active() is not True:
         raise InterruptedError
+    if sha256(original).hexdigest() != repair.TARGETS[case].sha256:
+        return {"case": case, "outcome": "source_drift", "scope": "controlled_development",
+                "source_sha256": sha256(original).hexdigest(), "publication_authorized": False}
     baseline = _observe(case + "-base", suite, original, run_stdio)
     report = {"case": case, "baseline": baseline, "attempts": [], "review_required": True,
               "publication_authorized": False, "scope": "controlled_development"}
@@ -126,7 +135,8 @@ def verified_proposal(case: str, original: bytes, report: dict) -> repair.Propos
     This validates content, not the origin of a report. A trusted operator must
     fetch the artifact from the approved CI run, never accept a model upload.
     """
-    if (report.get("case") != case or report.get("outcome") != "functional_improvement"
+    if (report.get("case") != case or report.get("scope") != "controlled_development"
+            or report.get("outcome") != "functional_improvement"
             or report.get("publication_authorized") is not False or report.get("review_required") is not True
             or type(report.get("attempts")) is not list or len(report["attempts"]) != 2):
         raise ValueError("A complete reviewed trial inventory is required.")
@@ -136,7 +146,8 @@ def verified_proposal(case: str, original: bytes, report: dict) -> repair.Propos
         plan, _, snapshot = _plan(SUITES[case], current)
         receipt = stdio.validate_stdio_receipt(observation["receipt"], plan, snapshot, 1, 65536)
         failed = tuple(row["id"] for row in receipt["cases"] if not row["passed"])
-        if (receipt["errors"] or observation["failed"] != list(failed)
+        if (stdio.canonical_bytes(observation.get("isolation")) != stdio.canonical_bytes(_ISOLATION)
+                or receipt["errors"] or observation["failed"] != list(failed)
                 or failed != (target.first, target.remaining, ())[i]
                 or observation["source_sha256"] != sha256(current).hexdigest()
                 or observation["snapshot_sha256"] != snapshot
