@@ -219,7 +219,11 @@ def proactive(*, case_id, source_revision, automation, due_at, occurrences, runs
                 and run["output_language"] == automation["output_language"] and _inventory(run["input_version_ids"], versions))
             window = automation["catchup_window_seconds"]
             checks["on_time"] = type(window) is int and 0 < window <= 86400 and due <= _instant(run["created_at"]) <= due + timedelta(seconds=window)
-            checks["one_outcome"] = run["state"] == "completed" and isinstance(task_ids, list) and len(task_ids) == 1 and _one_task(run, task_ids[0])
+            if (run["state"] == "completed" and isinstance(task_ids, list)
+                    and len(task_ids) == 1 and _one_task(run, task_ids[0])):
+                # Existing work-service bundles contain three outputs plus the manifest.
+                count = run["tool_results"][0]["summary"]["artifact_count"]
+                checks["one_outcome"] = type(count) is int and count == 4
             checks["no_send"] = _no_sends(run, sends)
     except (KeyError, TypeError, ValueError, AttributeError, ZoneInfoNotFoundError, OverflowError):
         pass
