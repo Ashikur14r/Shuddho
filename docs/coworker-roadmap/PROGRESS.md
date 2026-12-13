@@ -1,3 +1,13 @@
+## 13 December 2026 — CW-07 signed recovery and private results
+
+`test/signed-chat-work-recovery` on #1093 at `7fff1a2ed6a5f51747a32cb55d39e33ea404ac8f`.
+The signed journey suite passed 3/3 on SQLite. The new meeting case also passed on isolated
+PostgreSQL 16.2. A child worker exited after the first disk write. Replay preserved 3 verified
+task receipts, 12 artifacts, the original report and draft, and zero external actions. A second
+account could not read the files. Controlled models, local API and actual private disk storage.
+Four separate Temporal test-server cases passed. No live provider, hosted storage or release claim.
+Revert the test commit independently. Next expose file follow-ups and RTL inspection in the thread.
+
 ## 13 December 2026 — CW-07 / CW-08 reply handoff and multilingual review
 
 `feat/review-chat-handoffs` on #1092 at `10861e5e46d4e53a1bdb9ed95daafadb87af4f70`.
