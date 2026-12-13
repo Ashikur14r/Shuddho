@@ -371,6 +371,16 @@ sandbox_worker.subprocess.Popen = observed_stdio_process
 try:
     stdio_passed = run_stdio('stdio-bilingual-oracle-separated', stdio_bilingual_source, stdio_cases,
                              entrypoint='src/main.py', extra_files=stdio_bilingual_files)
+    # Additional controlled trials reuse the exact same supervised runner and cleanup checks.
+    import evolution_fly_trial
+    evolution_trials = {}
+    for case in ("normalized_span", "failure_unclassified"):
+        original = Path("/worker/fixtures", case + ".txt").read_bytes()
+        trial = evolution_fly_trial.run_trial(case, original, run_stdio, active=lambda: True)
+        assert trial["outcome"] in {"functional_improvement", "already_passing"}, trial
+        if trial["outcome"] == "functional_improvement":
+            evolution_fly_trial.verified_proposal(case, original, trial)
+        evolution_trials[case] = trial
     assert stdio_passed['launch_count'] == 2 and stdio_passed['control_count'] >= 3
     assert stdio_passed['completion']['stdout'] == 'hello ✓\nবাংলা ✓\n'
     assert stdio_passed['completion']['stderr'] == ''
@@ -413,6 +423,7 @@ stdio_evidence = {'evidence_kind': 'controlled_stdio_container', 'version': 1,
     'evidence_scope': 'Real image/bubblewrap isolation with controlled control replies; no hosted API or deployment claim',
     'profile': stdio_profile, 'executor_contract': stdio_contract,
     'uid': os.geteuid(), 'gid': os.getegid(), 'apparmor_label': label,
+    'evolution_trials': evolution_trials,
     'original_cases': stdio_passed, 'forged_report': stdio_forged,
     'zero_cases': stdio_zero, 'shared_output_budget': stdio_budget,
     'cancel_during_case': stdio_cancelled, 'candidate_reserved_exit': stdio_self_denied,
