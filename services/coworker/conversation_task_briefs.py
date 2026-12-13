@@ -217,13 +217,23 @@ class ConversationTaskBriefService:
                 require_current_memory_pins(db, owner, workspace_id, selection, self.settings)
         return {"state": "ready", **result}
 
-    async def propose(self, owner, conversation_id, message_id, *, expected_sequence, project_id=None):
+    async def propose(self, owner, conversation_id, message_id, *, expected_sequence, project_id=None,
+                      reference_message_id=None):
         if not self.settings.conversations_enabled or not self.settings.agent_runtime_enabled:
             raise CoworkerError("conversation_dispatch_unavailable", "Task preview is disabled.", 409)
         with self.sessions() as db:
             self._checked(db, owner, conversation_id, message_id, expected_sequence)
             history, known = self._history(db, owner, conversation_id, expected_sequence)
             self._project(db, self.settings, owner, conversation_id, project_id)
+            if reference_message_id is not None:
+                # Scope the hint to a completed answer already in the authorized
+                # context. Do not rehydrate old private file excerpts.
+                referenced = next((turn for turn in history if turn["message_id"] == reference_message_id), None)
+                row = db.get(ConversationMessage, reference_message_id) if referenced else None
+                if row is None or not isinstance(row.assistant_reply, dict) or row.assistant_reply.get("state") != "completed":
+                    return {"state": "needs_input", "question": "Which details should this task use? Restate them in your next message.",
+                            "brief": None, "canonical_digest": None}
+                referenced["referenced_answer"] = True
         recent_ids = [source_id for turn in reversed(history) for source_id in turn["source_ids"]]
         source_ids = list(dict.fromkeys([*recent_ids, *reversed(known)]))[:TASK_BRIEF_MAX_SOURCE_IDS]
         body = task_brief_body(history, source_ids)
@@ -236,6 +246,9 @@ class ConversationTaskBriefService:
                 "The latest conversation turn is too long for a task brief. Shorten it before reviewing.",
                 422,
             )
+        if reference_message_id and not any(turn.get("referenced_answer") for turn in history):
+            return {"state": "needs_input", "question": "The earlier answer no longer fits. Which details should I use?",
+                    "brief": None, "canonical_digest": None}
         if history and _SECOND.search(history[-1]["text"]):
             prior_options = "\n".join(
                 item["text"] + "\n" + item.get("assistant_reply", "") for item in history[:-1])
