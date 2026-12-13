@@ -10,39 +10,18 @@ import hashlib
 import hmac
 import json
 import re
-from datetime import datetime
 from contextlib import contextmanager
 from types import MappingProxyType
 from uuid import UUID, uuid4
 
-from sqlalchemy import DateTime, ForeignKey, JSON, String, UniqueConstraint, select
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from .errors import CoworkerError
-from .models import Account, utcnow
 from .evolution_diagnosis import diagnose
-
-
-class _DevelopmentBase(DeclarativeBase):
-    """Deliberately outside application metadata and the release migration graph."""
-
-
-class EvolutionExperiment(_DevelopmentBase):
-    """Explicitly provision only in a disposable development database with cw_accounts."""
-
-    __tablename__ = "cw_evolution_experiments"
-    id: Mapped[str] = mapped_column(String(36), primary_key=True)
-    owner_id: Mapped[str] = mapped_column(ForeignKey(Account.id, ondelete="CASCADE"))
-    event_digest: Mapped[str] = mapped_column(String(64))
-    contract: Mapped[dict] = mapped_column(JSON)
-    candidates: Mapped[list[dict]] = mapped_column(JSON)
-    selected_id: Mapped[str | None] = mapped_column(String(36))
-    integrity: Mapped[str] = mapped_column(String(64))
-    state: Mapped[str] = mapped_column(String(30))
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
-    __table_args__ = (UniqueConstraint("owner_id", "event_digest", name="uq_cw_evolution_owner_event"),)
+from .evolution_schema import EvolutionExperiment
+from .models import Account, utcnow
 
 
 # Closed evidence schema. No user text, commands, paths or diagnostic logs are admitted.

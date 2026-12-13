@@ -31,3 +31,19 @@ reference outputs is not model evaluation. No hosted execution, provider, promot
 staging or production qualification. Source only, disabled. Next connect approved
 snapshots to isolated Fly experiments. Revert source to roll back and retain development
 evidence separately. Exact head and checks are recorded on the draft PR.
+
+## Integration with the repaired EV-01/02 foundation
+
+The current branch incorporates #1084 at `c88f7ef90941f410ad1a6797cd4acc358107a023`.
+The original intake scenarios are the exact prefix of the extended tests. One
+development model supports both the selected candidate and evidence integrity.
+The explicit schema operations cover every persisted workflow state. Use a fresh
+disposable development database for this schema. No automatic data migration.
+
+The focused Evolution, migration and quality groups passed 209 tests with zero
+skips including real local Temporal recovery. Replayed both Fly trials from
+[run 49102446547](https://github.com/rumman52/Shuddho/actions/runs/49102446547)
+twice against `8f7d19500c0f7b51923feba30d4605202f861dbd`. Both source/test pairs
+matched the reviewed branch bytes. The three regression tests failed before
+the repairs and passed afterwards. These are historical, isolated trials.
+No new provider or production qualification. See the PR for exact head and CI.
