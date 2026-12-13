@@ -25,6 +25,8 @@ def trial_source(monkeypatch):
                                  b'    "sandbox_runner_unavailable": "sandbox_or_worker_failure",\n}\n'),
     }
 
+    snippets["worker_limits_unclassified"] = snippets["failure_unclassified"]
+
     def source(case):
         target = repair.TARGETS[case]
         data = (ROOT / target.path).read_bytes()
@@ -40,7 +42,7 @@ def trial_source(monkeypatch):
     return source
 
 
-@pytest.mark.parametrize("case", ["normalized_span", "failure_unclassified"])
+@pytest.mark.parametrize("case", ["normalized_span", "failure_unclassified", "worker_limits_unclassified"])
 def test_source_exact_separate_tests_and_bounded_repair(case, trial_source):
     content = trial_source(case)
     contract = repair.TARGETS[case]
@@ -67,7 +69,7 @@ def test_no_arbitrary_source_targets():
             repair.propose(case, b"x", ("failure",), previous=None)
 
 
-@pytest.mark.parametrize("case", ["normalized_span", "failure_unclassified"])
+@pytest.mark.parametrize("case", ["normalized_span", "failure_unclassified", "worker_limits_unclassified"])
 def test_isolated_case_plan_and_cancellation(case):
     from scripts import evolution_fly_trial as trial
     from scripts.fly_stdio_profile import parse_stdio_plan, canonical_bytes, PROFILE
@@ -140,7 +142,7 @@ def _synthetic_runner(name, driver, cases, *, extra_files):
                            "network_isolated": True, "filesystem_isolated": True, "environment_sanitized": True}}
 
 
-@pytest.mark.parametrize("case", ["normalized_span", "failure_unclassified"])
+@pytest.mark.parametrize("case", ["normalized_span", "failure_unclassified", "worker_limits_unclassified"])
 def test_review_recomputes_receipts_and_rejects_tampering(case, trial_source):
     from copy import deepcopy
     from scripts import evolution_fly_trial as trial
@@ -158,7 +160,8 @@ def test_review_recomputes_receipts_and_rejects_tampering(case, trial_source):
             trial.verified_proposal(case, data, changed)
 
 
-def test_review_branch_is_exact_resumable_and_owner_scoped(tmp_path, trial_source):
+@pytest.mark.parametrize("case", ["normalized_span", "worker_limits_unclassified"])
+def test_review_branch_is_exact_resumable_and_owner_scoped(tmp_path, trial_source, case):
     import subprocess
     pytest.importorskip("sqlalchemy")
     from scripts import evolution_fly_trial as trial
@@ -168,7 +171,6 @@ def test_review_branch_is_exact_resumable_and_owner_scoped(tmp_path, trial_sourc
     from services.coworker.evolution_intake import EvolutionExperiment, EvolutionIntake, approval_digest
     from services.coworker.errors import CoworkerError
 
-    case = "normalized_span"
     data = trial_source(case)
     target = repair.TARGETS[case]
     repo = tmp_path / "repo"
@@ -245,3 +247,24 @@ def test_review_branch_is_exact_resumable_and_owner_scoped(tmp_path, trial_sourc
     with pytest.raises(CoworkerError):
         review.prepare(**args)
     sessions.kw["bind"].dispose()
+
+
+def test_worker_limit_trial_is_inert_after_the_source_changes(trial_source):
+    from scripts import evolution_fly_trial as trial
+    case = "worker_limits_unclassified"
+    original = trial_source(case)
+    target = repair.TARGETS[case]
+    assert target.path == "services/coworker/evolution_diagnosis.py"
+    assert target.test_path == "tests/test_evolution_worker_output_limits.py"
+    assert target.first == ("sandbox_output_limit", "sandbox_artifact_limit")
+    assert target.remaining == ("sandbox_artifact_limit",)
+    first = repair.propose(case, original, target.first, previous=None)
+    final = repair.propose(case, original, target.remaining, previous=first)
+    assert first.test == final.test and b"sandbox_artifact_limit" in first.test
+    assert b"sandbox_output_limit" in first.source and b"sandbox_artifact_limit" not in first.source
+    for code in target.first:
+        assert final.source.count(code.encode()) == 1
+    for changed in (original + b" ", final.source):
+        result = trial.run_trial(case, changed, lambda *a, **kw: pytest.fail("unapproved execution"),
+                                 active=lambda: True)
+        assert result["outcome"] == "source_drift" and result["publication_authorized"] is False

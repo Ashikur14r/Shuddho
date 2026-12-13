@@ -1,4 +1,4 @@
-"""Deterministic, inert repairs for two pinned Python development failures.
+"""Deterministic, inert repairs for pinned Python development failures.
 
 The proposer sees only failed check IDs and one source blob. It has no shell,
 credentials, evaluator, permission to choose paths or ability to run its output.
@@ -32,6 +32,11 @@ TARGETS = MappingProxyType({
         "tests/test_evolution_failure_unclassified.py",
         "7e2e5f5e0d6220c0e1e768ecf4d2040a756a6f8d1088f8a5244c6aaf94eb6c77",
         ("sandbox_timeout", "sandbox_resource_limit"), ("sandbox_resource_limit",)),
+    "worker_limits_unclassified": Target(
+        "services/coworker/evolution_diagnosis.py",
+        "tests/test_evolution_worker_output_limits.py",
+        "0d9a020a7184eda177f697ae00dbfc0f6313be37367572559ef07fb51b17817a",
+        ("sandbox_output_limit", "sandbox_artifact_limit"), ("sandbox_artifact_limit",)),
 })
 
 
@@ -87,12 +92,22 @@ def test_mixed_language_newline_covers_the_whole_original_separator():
     return source, test
 
 
-def _diagnosis_fix(source: str, repair: bool) -> tuple[str, str]:
+def _diagnosis_fix(source: str, repair: bool, case: str) -> tuple[str, str]:
     marker = '    "sandbox_runner_unavailable": "sandbox_or_worker_failure",\n'
-    codes = TARGETS["failure_unclassified"].first
+    codes = TARGETS[case].first
     additions = "".join(f'    "{code}": "sandbox_or_worker_failure",\n'
                         for code in (codes if repair else codes[:1]))
     source = source.replace(marker, marker + additions)
+    if case == "worker_limits_unclassified":
+        return source, '''from services.coworker.evolution_diagnosis import diagnose
+
+
+def test_worker_output_limits_are_distinct_from_provider_and_unknown_failures():
+    for code in ("sandbox_output_limit", "sandbox_artifact_limit"):
+        assert diagnose(code) == "sandbox_or_worker_failure"
+    assert diagnose("provider_unavailable") == "provider_failure"
+    assert diagnose("sandbox_unknown_limit") is None
+'''
     test = '''from services.coworker.evolution_diagnosis import diagnose
 
 
@@ -115,7 +130,9 @@ def propose(case: str, original: bytes, failed: tuple[str, ...], *, previous: Pr
     elif failed != target.first:
         raise ValueError("No matching baseline diagnosis.")
     before = original.decode()
-    transform = _span_fix if case == "normalized_span" else _diagnosis_fix
-    after, test = transform(before, previous is not None)
+    if case == "normalized_span":
+        after, test = _span_fix(before, previous is not None)
+    else:
+        after, test = _diagnosis_fix(before, previous is not None, case)
     patch = _diff(target.path, before, after) + _diff(target.test_path, "", test)
     return Proposal(1 if previous is None else 2, after.encode(), test.encode(), patch.encode())
