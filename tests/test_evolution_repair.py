@@ -212,6 +212,16 @@ def test_review_branch_is_exact_resumable_and_owner_scoped(tmp_path):
     git("update-ref", "refs/heads/" + result["branch"], base)
     with pytest.raises(ValueError):
         review.prepare(**args)
+    # A sparse development checkout need not fetch unrelated private source.
+    missing = "b" * 40
+    git("update-index", "--add", "--cacheinfo", "100644", missing, "unrelated.txt")
+    partial = git("-c", "user.email=test@example.invalid", "-c", "user.name=Test",
+                  "commit-tree", git("write-tree", "--missing-ok"), "-p", base, "-m", "partial")
+    git("read-tree", base)
+    partial_signal = review.observation(repo, partial, report)
+    sparse = review.prepare(**{**args, "revision": partial,
+                               "approved_digest": approval_digest("alice", partial_signal)})
+    assert git("rev-parse", sparse["branch"] + ":unrelated.txt") == missing
     intake.cancel("alice", result["experiment_id"])
     with pytest.raises(CoworkerError):
         review.prepare(**args)

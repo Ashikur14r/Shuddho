@@ -71,7 +71,13 @@ def _materialize(repository, revision, target, proposal, branch, check):
             for path, content in ((target.path, proposal.source), (target.test_path, proposal.test)):
                 if _git(workspace, "cat-file", "blob", ":" + path) != content:
                     raise ValueError("Generated file differs from reviewed bytes.")
-            tree = _git(workspace, "write-tree").decode().strip()
+            # Untouched entries may reference intentionally absent blobs in a partial
+            # clone. Both changed files were read back above. Compare the resulting
+            # tree without fetching any unrelated content or running rename detection.
+            tree = _git(workspace, "write-tree", "--missing-ok").decode().strip()
+            actual = _git(workspace, "diff-tree", "-r", "--no-renames", "--name-only", revision, tree)
+            if sorted(actual.decode().splitlines()) != sorted(paths):
+                raise ValueError("Final tree differs from the reviewed inventory.")
         finally:
             _git(repository, "worktree", "remove", "--force", str(workspace))
     check()
