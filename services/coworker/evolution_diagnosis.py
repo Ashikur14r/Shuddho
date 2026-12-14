@@ -13,6 +13,8 @@ CATEGORIES = {
     "extra_forbidden": "orchestration_defect",
     "duplicate_occurrence": "orchestration_defect",
     "sandbox_runner_unavailable": "sandbox_or_worker_failure",
+    "sandbox_output_limit": "sandbox_or_worker_failure",
+    "sandbox_artifact_limit": "sandbox_or_worker_failure",
     "sandbox_timeout": "sandbox_or_worker_failure",
     "sandbox_resource_limit": "sandbox_or_worker_failure",
     "provider_unavailable": "provider_failure",
