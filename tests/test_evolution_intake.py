@@ -253,3 +253,23 @@ def test_development_routes_target_exercised_code(sessions, case, module, test):
     exp = admit(service(sessions), value={**signal(), "case_id": case})
     assert exp["source_path"] == "services/coworker/" + module
     assert exp["acceptance_test"] == test
+
+
+def test_same_patch_retest_is_replayable_but_cannot_loop_after_restart(sessions):
+    repo = service(sessions)
+    exp = admit(repo, value=signal())
+    eid, cid = exp["id"], str(uuid4())
+    repo.register_candidate("alice", eid, cid, "a" * 64, exp["baseline"])
+    for index, state in enumerate(("coding", "testing", "repairing", "testing")):
+        repo.checkpoint("alice", eid, cid, index, state, f"{index + 1:064x}")
+
+    restarted = service(sessions)
+    retried = restarted.checkpoint("alice", eid, cid, 3, "testing", f"{4:064x}")
+    assert len(retried["candidates"][0]["history"]) == 4
+    with pytest.raises(CoworkerError) as error:
+        restarted.checkpoint("alice", eid, cid, 4, "repairing", "b" * 64)
+    assert error.value.code == "evolution_candidate_limit"
+    assert restarted.get("alice", eid) == retried
+    evaluated = restarted.checkpoint("alice", eid, cid, 4, "evaluation_pending", "c" * 64)
+    assert evaluated["state"] == "evaluation_pending"
+    assert evaluated["candidates"][0]["patch_sha256"] == "a" * 64

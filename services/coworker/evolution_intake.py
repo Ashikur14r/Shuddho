@@ -57,6 +57,7 @@ _NEXT = {
     "generated": {"coding"},
     "coding": {"testing"},
     "testing": {"repairing", "evaluation_pending"},
+    "repairing": {"testing"},
     "evaluation_pending": {"evaluation_passed", "evaluation_rejected"},
     "evaluation_passed": {"review_pending"},
     "review_pending": {"review_rejected", "pr_ready"},
@@ -307,6 +308,7 @@ class EvolutionIntake:
                    state: str, evidence_sha256: str) -> dict:
         """Append a trusted observation once. Changed evidence or a stale writer conflicts.
 
+        One retest of unchanged bytes is allowed after a repair checkpoint.
         Repair and CI correction require another distinct registered patch, sharing
         the same two-candidate budget. "rejected" closes the entire experiment.
         No endpoint, publisher or approval is exposed.
@@ -332,6 +334,10 @@ class EvolutionIntake:
                         and previous == row.state and state in {"failed", "rejected"})
             if not selected or sequence != len(history) or state not in allowed:
                 raise _failure("evolution_transition_conflict", "Stale or invalid experiment transition.")
+            # An unchanged candidate may retest once. Count persisted history
+            # under the row lock so a restart cannot renew the repair allowance.
+            if state == "repairing" and any(step["state"] == "repairing" for step in history):
+                raise _failure("evolution_candidate_limit", "The candidate already used its repair attempt.")
             if state in {"repairing", "correction_pending"} and _exhausted(row):
                 raise _failure("evolution_candidate_limit", "No remaining candidate budget.")
             updated = {**item, "state": state, "history": [*history, entry]}
