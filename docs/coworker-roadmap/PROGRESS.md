@@ -3777,3 +3777,29 @@ Base main `fe13bf08`. Existing reviewed-journey, Writing and retry tests passed 
 - Base `d3b5acdb6c4269ee178c63679996d0ce4956b68b`; isolated branch `fix/rukh04-scheduled-profile-http-transport-20261208`. Align four scheduled-profile/paused-opportunity HTTPX clients with the existing freeze client: explicit `trust_env=False`, preserve redirect denial. Existing controlled fixtures assert both options, preserve immutable receipt and one-pause assertions and read-only observer.
 - Local scratch constructor reproduction with HTTPX 0.28.1 and pytest 9.0.2, synthetic absent CA file and proxy, no requests: RED 4 failed (FileNotFoundError), GREEN 4 passed / 0 skips. This is an isolated constructor test, not a full locked repository test. Local GitHub checkout unavailable (DNS). Exact-head CI and independent review remain required.
 - Source patch only; staging qualification, natural schedule evidence, transaction chaos matrix and production qualification/activation remain outstanding. No hosted changes, provider calls, credentials or external transactions. Owners A/C/D: inspect exact-head CI, independent review, then separately authorized staging evidence. SOURCE_ONLY / NO-GO.
+
+## 13 December 2026 - Evolution development comparison and trial checkpoint
+
+Branch `feat/evolution-development-comparison` from `7ea22d9146445ea70fe3dbb3ddb7992354bb3f3d`.
+The independent development-only comparison reuses the frozen pilot loader and scorer.
+Match 40 cases for one to five trials with separate Bangla and English results.
+Veto safety or case regressions and expose reported token, cost and time tradeoffs only
+for full matched gains. Trial independence, generation identity and cost remain unverified.
+No holdout access, live provider calls or release authority. Initial missing module and
+provenance tests failed as expected. Local comparison, Evolution, core and quality tests
+passed 140/140. Roll back by reverting this comparison. Next obtain independently
+authenticated generation identities, human linguistic review and budget receipts.
+
+Related development evidence, separate from this branch:
+- #1087 `8f7d19500c0f7b51923feba30d4605202f861dbd` replaces the development portion of #1084.
+- #1088 `112f4c9bd0e512eadeade41013f7a6f75d163bd8` stacks on #1087. Fly job
+  [151028057066](https://github.com/rumman52/Shuddho/actions/runs/49097533369/job/151028057066)
+  ran the earlier controlled trials. [Final run](https://github.com/rumman52/Shuddho/actions/runs/49098286237)
+  produced artifact 16669468288. A local PostgreSQL 16.2 readback reproduced both exact
+  Git trees and deduplicated retries. Real-clock local Temporal process replacement
+  and replay passed. The time-skipping test server previously timed out on this crash.
+- #1089 `5f96a4fbec0c8a016e526b66bafd1fa0776f48a3` fixes Writing insertion and CRLF spans.
+- #1090 `9494b90c1d6c45c6c0597351c9e728f9434a9e0c` fixes two diagnostic omissions on #1087.
+
+Review the independent drafts and recheck CI before integration. No hosted qualification,
+autonomous GitHub writer, production approval, merge, deployment or activation.
