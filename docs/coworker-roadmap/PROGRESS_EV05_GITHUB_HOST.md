@@ -1,0 +1,56 @@
+# EV-05 • Reviewed GitHub delivery and the next development cycle
+
+## Operator workflow
+
+Use the existing development intake and review process from #1087 and the draft
+claims from #1095. The operator authenticates the Fly report and intake consent
+outside the coding sandbox. The worker never receives a publishing credential.
+
+1. Call `scripts.evolution_cycle.record_outcome` with the approved experiment,
+   candidate, local development clone and authenticated trial report. The
+   selected candidate retains the verified observation, file digests and failure
+   counts under the existing integrity seal. Replays converge on one result.
+2. For regression planning, `next_cycle` accepts a pinned commit in that clone.
+   It returns a test path only if both files match the verified result. Otherwise
+   gather fresh evidence. A plan grants no publication or release permission.
+3. Build `review_package` for the exact owner, project, proposer and repository.
+   Arrange independent review of the diff and the candidate digest. Keep the
+   default-off host disabled until the caller has authenticated that decision.
+4. On the trusted operator host, `scripts.evolution_github_host.publish_review`
+   rebuilds the package, checks revocable authorization and uses a separate
+   installation credential. It may create the approved branch and one draft
+   in rumman52/Shuddho. It cannot force-update an existing branch or merge.
+5. On an uncertain response, repeat the read with the same binding. If the
+   result remains uncertain, reconcile the branch and all-state PR history with
+   the operator. Never issue a second write on inferred absence. Use the existing
+   CI and feedback handlers after confirmed publication.
+
+## Evidence and scope
+
+The two development receipts in [run 49102446547](https://github.com/rumman52/Shuddho/actions/runs/49102446547)
+were replayed against the original Git objects. The Writing case went from three
+failures to one to zero. The diagnosis case went from two to one to zero.
+After reopening the database, the selected regressions passed (two Writing
+tests and one diagnosis test). Human review remained pending. Both repairs are
+already in main, so neither is eligible for a fresh publication.
+
+The automated GitHub tests use a controlled transport with real Git and SQL.
+They cover incorrect identities, late changes, stale leases, concurrent publishers,
+ambiguous responses and independent review. Live end-to-end delivery still
+needs a new eligible case, separate reviewer and authorized host. No deployed
+runtime, credentials, production flags or protected evaluation data changed.
+
+## Rollback
+
+Keep the host disabled and revert this change. The optional candidate fields
+use the existing JSON record and require no DDL. Keep historical evidence and
+outstanding publication claims for reconciliation. Treat an already created
+draft as a separate human review decision.
+
+## Retry continuity
+
+After the same-candidate retest was added, a restart could cycle the same
+patch through repair and testing repeatedly. The intake now reads the sealed
+candidate history under the existing lock. One retest and its idempotent replay
+are allowed. Further repair cycles on that candidate fail before mutation.
+A changed patch still requires a distinct candidate under the original budget.
