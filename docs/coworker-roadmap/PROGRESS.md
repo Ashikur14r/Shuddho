@@ -1,3 +1,26 @@
+## 16 December 2026 — CW-07 bounded read-only progress reconnection
+
+Base `8bcc1d52909730ac9eaeacec5cfe549897e96d7b`; branch `fix/conversation-run-read-reconnect-20261216`.
+Independent UI slice; PR #1109 covers the separate multilingual completion/revision
+integration. The conversation card previously stopped polling after any read failure.
+Preserve the same run ID and owner-scoped GET API, clear stale output links on failure,
+and retry transient timeout/network/HTTP 408/500/502/503/504 failures at 5 and 10
+seconds, then expose explicit retry. Successful reads reset the consecutive-failure
+budget; terminal runs stop polling. Access denial, rate limits and wrong-run responses
+never trigger automatic retries. Navigation/client change cancels timers and fences late
+responses. No dispatch, run restart, new tool, approval, provider, migration, flag or
+deployment. Rollback: revert the bounded PR.
+
+Local Node 22 isolated tests against extracted old polling behavior: RED 3 failed,
+3 passed; GREEN 6 passed, zero skipped, strict TypeScript check of helper passed.
+Six additional React integration scenarios exercise 503/timeout recovery, account
+change and 401/403/404/429; full local checkout unavailable (GitHub DNS).
+Registered the helper suite in the existing runner. Exact-head frontend CI and
+independent review pending. This proves client-side reconnect behavior only, not
+actual PostgreSQL/Temporal worker interruption recovery, hosted multilingual quality,
+production qualification or activation. Next: exact-head frontend CI, then separately
+authorized real non-production restart evidence.
+
 ## 15 December 2026 — EV-01/02 reviewed deliverable completion evidence
 
 Base `34daa001765c348f884496629e4c0a9bd7b3b5c3`. The reviewed multilingual
