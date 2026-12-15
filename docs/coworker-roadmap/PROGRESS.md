@@ -13,6 +13,23 @@ bounded patch. Remaining: full multilingual customer journey including Arabic
 revision and interruption, independent send counter, and trusted evidence intake
 handoff. Exact branch checks and review are tracked on the draft PR.
 
+## 15 December 2026 — CW-07 private result follow-up in Chat
+
+Base `34daa001765c348f884496629e4c0a9bd7b3b5c3`; branch `feat/chat-verified-output-followup-20261215`. Attach an exact
+verified task output using fresh owner-manifest metadata, requiring matching artifact ID,
+name, SHA-256, availability and untrusted-source classification. Abort stale receipt/scope
+reads; preserve the draft, existing attachments, five-file limit and explicit Chat submission.
+Reuse the existing server grounding and revalidation, not a new authority or dispatch route.
+Local isolated Node 22 TypeScript-transpiled tests: RED 5 missing-function failures; GREEN
+5 passed, zero skipped. Full checkout and React dependencies unavailable locally (GitHub DNS);
+registered workspace regression exercises current/revoked artifact selection, removal,
+deduplication, and explicit Chat reply without proposal/dispatch. Full frontend/CI,
+authenticated PostgreSQL/Temporal recovery, private artifact access, Arabic revision and
+fluent-language acceptance remain pending. Existing main CI 49482681999 has five technical
+jobs passing, governance-audit and ci-merge-gate failing, ancestry skipped. No staging or
+production mutation, external sends, deployment or activation. Rollback: revert this bounded
+PR. Next: exact-head CI and signed-in persistence/recovery journey.
+
 ## 13 December 2026 — CW-07 / CW-08 reply handoff and multilingual review
 
 `feat/review-chat-handoffs` on #1092 at `10861e5e46d4e53a1bdb9ed95daafadb87af4f70`.

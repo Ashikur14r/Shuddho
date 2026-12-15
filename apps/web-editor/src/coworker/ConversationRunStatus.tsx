@@ -18,7 +18,11 @@ function validOutputFile(artifact: Artifact): boolean {
 }
 
 /** Resolve only persisted task receipts; model summaries never supply file links. */
-function RunOutputFiles({ client, run }: { client: CoworkerClient; run: AgentRun }) {
+type AskAboutFile = (artifact: Artifact, signal: AbortSignal) => Promise<void>;
+
+function RunOutputFiles({ client, run, onAskAboutFile, askAboutDisabled }: {
+  client: CoworkerClient; run: AgentRun; onAskAboutFile?: AskAboutFile; askAboutDisabled?: boolean;
+}) {
   const taskIds = [...new Set((run.cancel_requested || run.state === "cancelled" ? [] : run.tool_results ?? [])
     .filter(result => result.status === "completed" && result.resource_type === "task"
       && typeof result.resource_id === "string" && resourceId.test(result.resource_id))
@@ -79,6 +83,11 @@ function RunOutputFiles({ client, run }: { client: CoworkerClient; run: AgentRun
         </button>
         {isTextArtifact(artifact) && <a className="cw-secondary cw-open-editor-link"
           href={`/writing?artifact_id=${encodeURIComponent(artifact.id)}`}>Open in Writing Assistant</a>}
+        {onAskAboutFile && <button type="button" className="cw-secondary"
+          aria-label={`Ask about this file: ${artifact.filename}`} disabled={askAboutDisabled}
+          onClick={() => {
+            if (!current.signal.aborted) return onAskAboutFile(artifact, current.signal);
+          }}>Ask about this file</button>}
       </div>)}</div>}
     {current && !current.loading && !current.unavailable && current.files.length === 0
       && <p className="rukh-muted">This task has no files available.</p>}
@@ -90,7 +99,9 @@ function RunOutputFiles({ client, run }: { client: CoworkerClient; run: AgentRun
 }
 
 /** Read-only projection of an owned run. Loading or retrying never starts work. */
-export default function ConversationRunStatus({ client, runId, eager = true }: { client: CoworkerClient; runId: string; eager?: boolean }) {
+export default function ConversationRunStatus({ client, runId, eager = true, onAskAboutFile, askAboutDisabled }: {
+  client: CoworkerClient; runId: string; eager?: boolean; onAskAboutFile?: AskAboutFile; askAboutDisabled?: boolean;
+}) {
   const [expanded, setExpanded] = useState(false);
   const shouldLoad = eager || expanded;
   const [snapshot, setSnapshot] = useState<{ id: string; client: CoworkerClient; run: AgentRun | null; error: string }>({ id: runId, client, run: null, error: "" });
@@ -127,7 +138,7 @@ export default function ConversationRunStatus({ client, runId, eager = true }: {
     {error ? <><p className="cw-error" role="alert">{error}</p><button type="button" className="cw-text-button" aria-label="Retry Agent progress" onClick={() => setRevision(value => value + 1)}>Retry</button></> :
       run ? <>
         <p className="rukh-run-message" dir="auto">{run.message}</p>
-        <RunOutputFiles client={client} run={run} />
+        <RunOutputFiles client={client} run={run} onAskAboutFile={onAskAboutFile} askAboutDisabled={askAboutDisabled} />
         {run.steering_instructions?.length > 0 && <details>
           <summary>User instructions · {run.steering_instructions.length}</summary>
           <ol>{run.steering_instructions.map(item => <li key={item.revision}>
