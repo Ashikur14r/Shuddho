@@ -187,7 +187,8 @@ def record_feedback(*, intake: EvolutionIntake, handoff: Handoff,
         states = ("correction_pending",)
     digest = _digest([publication["binding_sha256"], asdict(observation)])
     start = next(i for i, e in enumerate(item["history"]) if e["state"] == "pr_opened") + 1
-    if (type(observation) is ReviewFinding and len(item["history"]) > start
+    # Preserve an earlier green observation; current negative feedback is appended.
+    if (states[-1] == "correction_pending" and len(item["history"]) > start
             and item["history"][start]["state"] == "awaiting_human_approval"):
         start += 1
     for index, state in enumerate(states, start):
