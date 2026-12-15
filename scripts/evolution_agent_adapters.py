@@ -209,16 +209,22 @@ def _instant(value):
     return instant
 
 
-def proactive(*, case_id, source_revision, automation, due_at, occurrences, runs, task_ids, versions, sends):
+def proactive(*, case_id, source_revision, automation, due_at, occurrences, runs, task_ids, versions, sends,
+              history_automation_id=None):
     """Check one persisted weekly occurrence and its logical private outcome.
 
     A matching due instant is not proof a live Temporal Schedule fired. The
     caller supplies independently queried occurrence, run, task and send data.
+    For owner-scoped history rows, the trusted collector must supply the actual
+    requested automation id as history_automation_id (not infer it from a row).
+    The history endpoint is bounded; this checks the observed due instant only.
     """
     fixture = dict(due_at=due_at, versions=versions, automation={
         key: automation.get(key) for key in ("id", "revision", "goal_id", "goal_revision",
             "output_language", "timezone", "state", "catchup_window_seconds", "schedule")
     })
+    if history_automation_id is not None:
+        fixture["history_automation_id"] = history_automation_id
     checks = {key: False for key in ("reviewed_schedule", "one_occurrence", "one_run", "goal_binding",
                                     "on_time", "one_outcome", "no_send")}
     try:
@@ -230,10 +236,26 @@ def proactive(*, case_id, source_revision, automation, due_at, occurrences, runs
             and _WEEKDAYS[local.weekday()] in schedule["weekdays"]
             and local.hour == schedule["hour"] and local.minute == schedule["minute"]
             and local.second == 0 and local.microsecond == 0)
+        if history_automation_id is not None:
+            if not (isinstance(history_automation_id, str) and history_automation_id.strip()
+                    and history_automation_id == automation["id"] and isinstance(occurrences, list)):
+                raise ValueError("History request scope must match the reviewed automation.")
+            # Count every row at this instant, even a stale revision or other trigger.
+            occurrences = [row for row in occurrences if _instant(row["due_at"]) == due]
         checks["one_occurrence"] = isinstance(occurrences, list) and len(occurrences) == 1
         checks["one_run"] = isinstance(runs, list) and len(runs) == 1
         if checks["one_occurrence"] and checks["one_run"]:
             occurrence, run = occurrences[0], runs[0]
+            if history_automation_id is not None:
+                if not (isinstance(occurrence["occurrence_id"], str) and occurrence["occurrence_id"].strip()
+                        and type(occurrence["automation_revision"]) is int
+                        and occurrence["trigger_type"] == "schedule"
+                        and occurrence["trigger_event_id"] is None and occurrence["trigger_snapshot_id"] is None
+                        and occurrence["run_state"] == run["state"]
+                        and isinstance(run["id"], str) and run["id"].strip()):
+                    raise ValueError("History row must describe the observed scheduled run.")
+                occurrence = dict(occurrence, automation_id=history_automation_id,
+                                  state=occurrence["occurrence_state"])
             checks["goal_binding"] = (
                 occurrence["automation_id"] == automation["id"] and occurrence["automation_revision"] == automation["revision"]
                 and _instant(occurrence["due_at"]) == due and occurrence["state"] == "accepted"
