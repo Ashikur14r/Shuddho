@@ -360,7 +360,7 @@ export default function CoworkerWorkspace({ client, email, signOut, initialDraft
     {view === "settings" && <SettingsWorkspace client={client} email={email} />}
     {view === "projects" && <ProjectWorkspace key={projectEntryRevision} client={client} onCreateModeChange={setProjectCreateMode} />}
     {view === "goals" && workspace && <GoalWorkspace client={client} openAgent={() => { setFocusAgentRunId(null); navigateView("agent"); }} openAutomations={() => navigateView("automations")} />}
-    {view === "automations" && workspace && <AutomationWorkspace client={client} />}
+    {view === "automations" && workspace && <AutomationWorkspace client={client} openAgent={runId => { setFocusAgentRunId(runId); navigateView("agent"); }} />}
     {view === "browser" && workspace && <BrowserWorkspace client={client} />}
     {view === "sandbox" && workspace && <FlyWorkspace client={client} accountId={workspace.account_id} />}
     {view === "transactions" && workspace && <TransactionWorkspace client={client} reviewAction={action => { setFocusActionId(action.id); setView("actions"); }} />}

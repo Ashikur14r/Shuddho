@@ -1242,6 +1242,7 @@ export class CoworkerClient {
     return this.json<PersonalAutomation>("/api/v1/automations", { method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": key }, body: JSON.stringify(input) });
   }
   updateAutomation(id: string, revision: number, input: {
+    goal_revision?: number; output_language?: string;
     schedule?: AutomationSchedule; quiet_hours?: { start: string; end: string } | null;
     timezone?: string; tool_allowlist?: PersonalAutomation["tool_allowlist"];
     connector_read_grant_ids?: string[];
