@@ -1,3 +1,18 @@
+## 15 December 2026 — EV-01/02 reviewed deliverable completion evidence
+
+Base `34daa001765c348f884496629e4c0a9bd7b3b5c3`. The reviewed multilingual
+completion guard previously trusted receipt counts without checking persisted
+owner-scoped artifact records. Require a positive integer count and exact
+agreement with the existing task artifact inventory. Preserve legacy paths.
+Isolated SQLite reproduction using the exact extracted repository method and
+minimal ORM fixtures: RED 7 failed / 2 passed; GREEN 9 passed / 0 failed / 0 skipped.
+The added repository integration regressions require full CI; local checkout
+blocked by DNS and Temporal dependencies are unavailable. No live provider,
+production operation, activation or migration. Roll back by reverting this
+bounded patch. Remaining: full multilingual customer journey including Arabic
+revision and interruption, independent send counter, and trusted evidence intake
+handoff. Exact branch checks and review are tracked on the draft PR.
+
 ## 13 December 2026 — CW-07 / CW-08 reply handoff and multilingual review
 
 `feat/review-chat-handoffs` on #1092 at `10861e5e46d4e53a1bdb9ed95daafadb87af4f70`.
