@@ -378,8 +378,10 @@ try:
         sandbox_entrypoint._root_owned_regular(Path("/worker") / resource)
     import evolution_fly_trial
     evolution_trials = {}
-    for case in ("normalized_span", "failure_unclassified"):
-        original = Path("/worker/fixtures", case + ".txt").read_bytes()
+    for case in ("normalized_span", "failure_unclassified", "worker_limits_unclassified"):
+        # Both diagnostic trials use the same root-owned source with separate immutable pins.
+        fixture = "failure_unclassified" if case == "worker_limits_unclassified" else case
+        original = Path("/worker/fixtures", fixture + ".txt").read_bytes()
         trial = evolution_fly_trial.run_trial(case, original, run_stdio, active=lambda: True)
         # Changed upstream sources require a newly reviewed pin. Never run a stale template.
         assert trial["outcome"] in {"functional_improvement", "source_drift"}, trial
