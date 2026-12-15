@@ -64,7 +64,7 @@ _NEXT = {
     "pr_ready": {"pr_opened"},
     "pr_opened": {"ci_failed", "correction_pending", "awaiting_human_approval"},
     "ci_failed": {"correction_pending"},
-    "awaiting_human_approval": {"approved", "correction_pending"},
+    "awaiting_human_approval": {"approved", "ci_failed", "correction_pending"},
     "approved": {"completed"},
 }
 _REPLACEABLE = {"repairing", "evaluation_rejected", "review_rejected", "correction_pending"}
@@ -305,16 +305,19 @@ class EvolutionIntake:
             raise _failure("not_found", "Candidate not found.", 404)
 
     def checkpoint(self, owner: str, experiment_id: str, candidate_id: str, sequence: int,
-                   state: str, evidence_sha256: str) -> dict:
+                   state: str, evidence_sha256: str, *, reject_exhausted_review: bool = False) -> dict:
         """Append a trusted observation once. Changed evidence or a stale writer conflicts.
 
         One retest of unchanged bytes is allowed after a repair checkpoint.
         Repair and CI correction require another distinct registered patch, sharing
         the same two-candidate budget. "rejected" closes the entire experiment.
+        For an authenticated review finding, exhausted correction is a terminal
+        rejection rather than leaving an invalid draft eligible for approval.
         No endpoint, publisher or approval is exposed.
         """
         if (type(sequence) is not int or sequence < 0 or type(state) is not str
-                or not _sha(evidence_sha256)):
+                or not _sha(evidence_sha256) or type(reject_exhausted_review) is not bool
+                or (reject_exhausted_review and state != "correction_pending")):
             raise _failure("evolution_checkpoint_invalid", "Invalid checkpoint.", 422)
         with self._write() as db:
             row = self._row(db, owner, experiment_id, lock=True)
@@ -327,6 +330,12 @@ class EvolutionIntake:
             if sequence < len(history) and history[sequence] == entry:
                 return self._snapshot(row)
             previous = item["state"]
+            if (reject_exhausted_review and previous in {"pr_opened", "awaiting_human_approval", "rejected"}
+                    and _exhausted(row)):
+                state = "rejected"
+                entry = {"state": state, "evidence_sha256": evidence_sha256}
+                if sequence < len(history) and history[sequence] == entry:
+                    return self._snapshot(row)
             allowed = _NEXT.get(previous, set()) | {"failed", "rejected"}
             selected = (previous == "generated" and row.state in {"candidate_generated"} | _REPLACEABLE
                         or row.selected_id == candidate_id and previous in _NEXT and previous == row.state
