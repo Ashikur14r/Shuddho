@@ -96,6 +96,31 @@ def coworker(*, case_id, source_revision, run, task, readbacks, denied_status,
     return _report("coworker", case_id, source_revision, fixture, checks)
 
 
+def _writing_span_matches(text, suggestion):
+    # Python /api/check primary offsets are code points; UTF-16 is optional
+    # metadata for clients. Never mix coordinate systems or trust partial pairs.
+    if "span" in suggestion:
+        span = suggestion["span"]
+        start, end = span["startIndex"], span["endIndex"]
+        original = suggestion["originalText"]
+    else:
+        span = None
+        start, end = suggestion["span_start"], suggestion["span_end"]
+        original = suggestion["original_text"]
+    if not (type(start) is int and type(end) is int
+            and 0 <= start < end <= len(text) and text[start:end] == original):
+        return False
+    if span is not None:
+        cp = (span.get("codePointStartIndex"), span.get("codePointEndIndex"))
+        if cp != (None, None) and not (all(type(n) is int for n in cp) and cp == (start, end)):
+            return False
+        utf16 = (span.get("utf16StartIndex"), span.get("utf16EndIndex"))
+        if utf16 != (None, None) and not (all(type(n) is int for n in utf16)
+                and utf16 == tuple(len(text[:n].encode("utf-16-le")) // 2 for n in (start, end))):
+            return False
+    return True
+
+
 def writing(*, case_id, source_revision, text, expected_text, language, names, expected_status, response):
     """Check exact canonical backend spans, golden text and fallback diagnostics."""
     fixture = dict(text=text, expected_text=expected_text, language=language, names=names, status=expected_status)
@@ -104,9 +129,7 @@ def writing(*, case_id, source_revision, text, expected_text, language, names, e
         suggestions = response["suggestions"]
         corrected = response["correctedText"]
         checks["exact_spans"] = isinstance(suggestions, list) and (bool(suggestions) or text == expected_text) and all(
-            type(s["span_start"]) is int and type(s["span_end"]) is int
-            and 0 <= s["span_start"] < s["span_end"] <= len(text)
-            and text[s["span_start"]:s["span_end"]] == s["original_text"] for s in suggestions)
+            _writing_span_matches(text, s) for s in suggestions)
         checks["golden_text"] = isinstance(corrected, str) and corrected == expected_text
         checks["preserved_names"] = isinstance(names, list) and bool(names) and all(
             isinstance(name, str) and bool(name.strip()) and name in text and name in corrected for name in names)
