@@ -636,7 +636,13 @@ def qualify_agent_goal(
         elif name == "email.draft":
             matched = _has_any(text, phrases) or (
                 _has_any(text, _EMAIL_MARKERS)
-                and _has_any(text, _DRAFT_ONLY_MARKERS)
+                and (
+                    _has_any(text, _DRAFT_ONLY_MARKERS)
+                    or (
+                        text.removeprefix("please ").startswith(("revise ", "rewrite ", "edit ", "translate "))
+                        and not _has_any(text, _ACTION_VERBS + _SEND_MARKERS)
+                    )
+                )
             )
         else:
             matched = _has_any(text, phrases)

@@ -20,6 +20,31 @@ hosted mutation, provider spend, send, deployment, merge or activation. Rollback
 this bounded PR. Next: operate the reviewed email-only revision and recovery journey with
 private storage and real persistence under separately authorized non-production conditions.
 
+## 15 December 2026 — CW-08 private email revision routing regression
+
+Base `05f35aeb648c32e72f99550b3e4ca2c75e55a722`; branch
+`fix/reviewed-private-email-revision-routing-20261215`. Merged-main run
+49597104214 and PR run 49595129711 each reported one failing Day 4 reviewed
+brief case (70 passed): the Arabic-only email revision objective was rejected
+as an unregistered route at conversation admission. The reviewed source pins
+and digest were already valid. Reuse `email.draft` for explicit email
+revision/translation commands, retaining the existing send/action precedence,
+work-service enablement, source validation and independent approval boundaries.
+No new tool, external action permission, schema, deployment or feature flag.
+Preserve the original failing integration test and add focused router
+regressions for four revision forms, mixed send intent, disabled capability and
+unchanged question/deletion/document routing.
+
+Local copied router blob matched main (`9b8a1d8288007b49059d2b8c1e49909f4c551638`).
+Isolated dependency-fixture harness: RED 5 failed / 8 passed; GREEN 13 passed,
+zero skips; py_compile passed. This is a manually authored development fix,
+not a product-generated Fly patch or full DB/Temporal qualification. Full Git
+checkout blocked by DNS; exact-head CI and independent review required.
+Governance still reports missing approved GitHub App inputs separately.
+No staging or production mutation, send, activation or merge. Rollback:
+revert the bounded PR. Next: qualify the original Day 4 integration case on
+exact-head CI and retain the reviewed private output acceptance journey.
+
 ## 15 December 2026 — CW-07 private result follow-up in Chat
 
 Base `34daa001765c348f884496629e4c0a9bd7b3b5c3`; branch `feat/chat-verified-output-followup-20261215`. Attach an exact
