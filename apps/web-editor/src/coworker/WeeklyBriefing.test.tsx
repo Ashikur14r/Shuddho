@@ -3,6 +3,7 @@ import test from "node:test";
 import React from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import type { CoworkerClient, ProjectDetail } from "./client";
+import { WorkspaceError } from "./client";
 import WeeklyBriefing, { weeklyIntent, nextDhaka } from "./WeeklyBriefing";
 
 const request = "প্রতি বৃহস্পতিবার ঢাকা সময় সকাল ৯টায় আমার প্রজেক্টের সারাংশ স্প্যানিশে তৈরি করো। টিমকে পাঠানোর আগে আমাকে দেখাও।";
@@ -23,14 +24,16 @@ test("Bangla and English weekly requests are suggestions, never send permission"
   assert.equal(weeklyIntent("Every Friday at 10:00 Europe/Paris prepare a brief"), null);
   assert.equal(weeklyIntent("ঢাকা সম্পর্কে একটি প্রতিবেদন তৈরি করো"), null);
   assert.equal(weeklyIntent("Review every report about Dhaka"), null);
+  assert.equal(weeklyIntent("Starting next week, every Thursday at 9 Dhaka time create a Spanish brief"), "create");
   assert.equal(nextDhaka(4, "09:00", Date.parse("2026-12-16T22:00Z")), "2026-12-17T03:00:00.000Z");
   assert.equal(nextDhaka(4, "09:00", Date.parse("2026-12-17T03:00Z")), "2026-12-24T03:00:00.000Z");
 });
 
-async function scenario(text: string, check: (tree: ReactTestRenderer, calls: any[]) => Promise<void>) {
+async function scenario(text: string, check: (tree: ReactTestRenderer, calls: any[]) => Promise<void>,
+  options: { goalRevision?: number; rejectSchedule?: boolean; loseCorrected?: boolean } = {}) {
   const calls: any[] = [];
-  const goal = { id: "goal", revision: 1, project_id: project.id, state: "active", objective: request,
-    authorized_resources: [{ kind: "document", reference: "one" }], budget: { max_runs: 4 } };
+  const goal = { id: "goal", revision: options.goalRevision ?? 1, project_id: project.id, state: "active", objective: request,
+    constraints: ["Private only"], authorized_resources: [{ kind: "document", reference: "one" }], budget: { max_runs: 4 } };
   const current = { id: "schedule", goal_id: goal.id, goal_revision: 1, revision: 3, state: "active",
     run_profile: "briefing", timezone: "Asia/Dhaka", output_language: "es", connector_read_grant_ids: [],
     schedule: { kind: "weekly", weekdays: ["thu"], hour: 9, minute: 0 }, expires_at: "2099-01-01T00:00:00Z" };
@@ -45,9 +48,14 @@ async function scenario(text: string, check: (tree: ReactTestRenderer, calls: an
       subscription: id === "active" ? { grant_id: id, state: "active" } : null,
     }),
     createGoal: async (body: any, key: string) => { calls.push(["goal", body, key]); return { ...goal, ...body }; },
+    updateGoal: async (id: string, rev: number, patch: any) => {
+      calls.push(["change", id, rev, patch]); return { ...goal, ...patch, revision: rev + 1 };
+    },
     createAutomation: async (body: any, key: string) => {
       calls.push(["create", body, key]);
+      if (calls.length === 2 && options.rejectSchedule) throw new WorkspaceError("Invalid", 422);
       if (calls.length === 2) throw new Error("reply lost");
+      if (calls.length === 4 && options.loseCorrected) throw new Error("reply lost");
       return { ...current, ...body };
     },
     updateAutomation: async (...args: any[]) => { calls.push(args); return { ...current, output_language: "ar" }; },
@@ -72,8 +80,10 @@ test("weekly private review requires selected documents and reuses both identiti
     const submit = () => act(async () => tree.root.findByType("form").props.onSubmit({ preventDefault() {} }));
     await submit();
     await submit();
-    assert.deepEqual(calls[0], calls[2]);
-    assert.deepEqual(calls[1], calls[3]);
+    assert.equal(calls.length, 3);
+    assert.equal(calls[0][2], "weekly-goal-msg");
+    assert.equal(calls[1][1].goal_id, "goal");
+    assert.deepEqual(calls[1], calls[2]);
     assert.equal(calls[0][1].objective, request);
     assert.deepEqual(calls[0][1].authorized_resources.map((x: any) => x.reference), ["one", "two"]);
     assert.deepEqual(calls[1][1].schedule, { kind: "weekly", weekdays: ["thu"], hour: 9, minute: 0 });
@@ -82,6 +92,33 @@ test("weekly private review requires selected documents and reuses both identiti
     assert.equal(calls[1][1].run_profile, "briefing");
     assert.deepEqual(calls[1][1].tool_allowlist, []);
   });
+});
+
+test("language-only approval cannot silently accept a changed goal", async () => {
+  await scenario(followup, async (tree, calls) => {
+    const select = tree.root.findByProps({ "aria-label": "Weekly briefing" });
+    await act(async () => select.props.onChange({ target: { value: "schedule" } }));
+    assert.equal(tree.root.findByProps({ type: "submit" }).props.disabled, true);
+    assert.equal(calls.length, 0);
+    await act(async () => tree.root.findByProps({ type: "checkbox" }).props.onChange({ target: { checked: true } }));
+    await act(async () => tree.root.findByType("form").props.onSubmit({ preventDefault() {} }));
+    assert.deepEqual(calls, [["schedule", 3, { goal_revision: 2, output_language: "ar" }]]);
+  }, { goalRevision: 2 });
+});
+
+test("correcting sources after schedule rejection updates the same unscheduled goal", async () => {
+  await scenario(request, async (tree, calls) => {
+    for (const i of [0, 1]) {
+      await act(async () => tree.root.findAllByProps({ type: "checkbox" })[i].props.onChange({ target: { checked: true } }));
+      await act(async () => tree.root.findByType("form").props.onSubmit({ preventDefault() {} }));
+    }
+    assert.deepEqual(calls.map(call => call[0]), ["goal", "create", "change", "create"]);
+    assert.equal(calls[2][1], "goal");
+    assert.equal(calls[2][2], 1);
+    assert.equal(calls[2][3].authorized_resources.length, 2);
+    assert.equal(calls[3][1].goal_revision, 2);
+    assert.equal(calls[3][2], calls[1][2]);
+  }, { rejectSchedule: true });
 });
 
 test("Arabic follow-up explicitly selects the project schedule and pins both revisions", async () => {
@@ -108,4 +145,17 @@ test("review checks selected calendar sync before creating a goal", async () => 
     await saveWith("active");
     assert.deepEqual(calls[1][1].connector_read_grant_ids, ["active"]);
   });
+});
+
+test("a lost reply after a source correction retries the same reviewed revision", async () => {
+  await scenario(request, async (tree, calls) => {
+    const submit = () => act(async () => tree.root.findByType("form").props.onSubmit({ preventDefault() {} }));
+    for (const i of [0, 1]) {
+      await act(async () => tree.root.findAllByProps({ type: "checkbox" })[i].props.onChange({ target: { checked: true } }));
+      await submit();
+    }
+    await submit();
+    assert.equal(calls.length, 5);
+    assert.deepEqual(calls[4], calls[3]);
+  }, { rejectSchedule: true, loseCorrected: true });
 });

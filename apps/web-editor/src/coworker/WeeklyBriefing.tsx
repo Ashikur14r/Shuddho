@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import type { ConnectorReadGrant, CoworkerClient, PersonalAutomation, PersonalGoal, ProjectDetail } from "./client";
+import { WorkspaceError } from "./client";
 import OutputLanguagePicker, { outputLanguages, validCustomLanguageTag } from "./OutputLanguagePicker";
 
 const days = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
@@ -9,12 +10,12 @@ const bangla = ["রবিবার", "সোমবার", "মঙ্গলব�
 // A suggestion only. Nothing is admitted from a message or an assistant reply.
 export function weeklyIntent(text: string) {
   if (!/brief|summary|report|সারাংশ|প্রতিবেদন|রিপোর্ট|ব্রিফ/i.test(text)) return null;
-  if (/আগামী সপ্তাহ থেকে|from next week|starting next week/i.test(text)) return "revise";
-  if (!/ঢাকা|\bDhaka\b/i.test(text)) return null;
   const words = text.toLowerCase().replace(/\s+/g, " ");
-  if (/সাপ্তাহিক|প্রতি সপ্তাহ|\bweekly\b/i.test(words)
+  const recurring = /সাপ্তাহিক|প্রতি সপ্তাহ|\bweekly\b/i.test(words)
     || bangla.some(day => words.includes("প্রতি " + day))
-    || english.some(day => words.includes("every " + day.toLowerCase()))) return "create";
+    || english.some(day => words.includes("every " + day.toLowerCase()));
+  if (recurring && /ঢাকা|\bDhaka\b/i.test(text)) return "create";
+  if (/আগামী সপ্তাহ থেকে|from next week|starting next week/i.test(text)) return "revise";
   return null;
 }
 
@@ -41,6 +42,9 @@ export default function WeeklyBriefing({ client, project, messageId, text }: Pro
   const [saved, setSaved] = useState<PersonalAutomation>();
   const [bindings, setBindings] = useState<Binding[]>([]);
   const [target, setTarget] = useState("");
+  const [acceptRevision, setAcceptRevision] = useState(false);
+  const [unscheduled, setUnscheduled] = useState<PersonalGoal>();
+  const [uncertain, setUncertain] = useState(false);
   const [documents, setDocuments] = useState<string[]>([]);
   const [grants, setGrants] = useState<ConnectorReadGrant[]>([]);
   const [calendar, setCalendar] = useState("");
@@ -64,6 +68,7 @@ export default function WeeklyBriefing({ client, project, messageId, text }: Pro
   if (!intent) return null;
   const revise = intent === "revise";
   const binding = bindings.find(b => b.automation.id === target);
+  const changed = binding && binding.goal.revision !== binding.automation.goal_revision;
   const sources = project.resources.filter(r => r.resource_type === "document");
   const existing = binding?.automation.schedule;
   const due = day >= 0 && time ? nextDhaka(day, time, now) : "";
@@ -71,7 +76,7 @@ export default function WeeklyBriefing({ client, project, messageId, text }: Pro
   const changeDue = existing?.kind === "weekly" && binding?.automation.timezone === "Asia/Dhaka"
     ? existing.weekdays.map(d => nextDhaka(days.indexOf(d), existing.hour + ":" + existing.minute, now)).sort()[0] : "";
   const ready = (choice !== "custom" || validCustomLanguageTag(custom)) && (revise
-    ? Boolean(binding && changeDue && Date.parse(changeDue) < Date.parse(binding.automation.expires_at!) && language !== binding.automation.output_language)
+    ? Boolean(binding && (!changed || acceptRevision) && changeDue && Date.parse(changeDue) < Date.parse(binding.automation.expires_at!) && language !== binding.automation.output_language)
     : Boolean(due && documents.length && documents.every(id => sources.some(s => s.resource_id === id))
       && text.length <= 4000));
   const label = revise ? tr("রিপোর্টের ভাষা পরিবর্তন", "Change briefing language")
@@ -93,7 +98,7 @@ export default function WeeklyBriefing({ client, project, messageId, text }: Pro
       }));
       setGrants(reads.enabled ? reads.grants.filter(g => g.state === "active" && g.capability === "calendar_read"
         && g.purpose === "agent_context" && g.destination === "planner_context" && Date.parse(g.expires_at) > Date.now()) : []);
-      setNow(Date.now()); setTarget(""); setCalendar(""); setOpen(true);
+      setNow(Date.now()); setTarget(""); setAcceptRevision(false); setCalendar(""); setOpen(true);
     } catch (e) { setError(String(e)); }
     finally { setBusy(false); }
   }
@@ -103,13 +108,14 @@ export default function WeeklyBriefing({ client, project, messageId, text }: Pro
     if (busy || !ready) return;
     setBusy(true); setError("");
     try {
-      if (!revise && calendar) {
+      if (!revise && calendar && !uncertain) {
         const { subscription } = await client.connectorReadSubscription(calendar);
         if (active.current !== client) return;
         if (subscription?.grant_id !== calendar || !["pending", "active", "renewing"].includes(subscription.state))
           throw new Error(tr("ক্যালেন্ডার সিঙ্ক চালু করুন অথবা ক্যালেন্ডার সরিয়ে দিন।", "Enable calendar sync or remove this calendar."));
       }
       if (Date.parse(revise ? changeDue : due) <= Date.now()) {
+        if (uncertain) throw new Error(tr("Automations-এ সময়সূচি যাচাই করুন।", "Check the schedule in Automations before proceeding."));
         setNow(Date.now());
         throw new Error(tr("সময় পেরিয়েছে। নতুন তারিখ যাচাই করুন।", "Review the new date. The previous time has passed."));
       }
@@ -118,15 +124,21 @@ export default function WeeklyBriefing({ client, project, messageId, text }: Pro
           goal_revision: binding.goal.revision, output_language: language,
         }));
       } else if (!revise) {
-        const goal = await client.createGoal({
+        const authorized_resources = documents.slice().sort().map(reference => ({ kind: "document" as const, reference }));
+        let goal = unscheduled ?? await client.createGoal({
           objective: text, timezone: "Asia/Dhaka", project_id: project.id, state: "active", deadline_at: null,
           constraints: ["Private briefing only. Never send."], success_criteria: [], milestones: [], next_review_at: null,
           budget: { max_runs: 4, max_planner_tokens: null },
-          authorized_resources: documents.slice().sort().map(reference => ({ kind: "document", reference })),
+          authorized_resources,
         }, "weekly-goal-" + messageId);
         if (active.current !== client) return;
-        if (goal.state !== "active" || goal.revision !== 1 || goal.project_id !== project.id)
+        if (goal.state !== "active" || goal.revision !== (unscheduled?.revision ?? 1) || goal.project_id !== project.id)
           throw new Error(tr("লক্ষ্য বদলেছে। আবার যাচাই করুন।", "The goal changed. Review it in Goals."));
+        if (unscheduled && !uncertain && JSON.stringify(goal.authorized_resources.map(r => r.reference).sort()) !== JSON.stringify(documents.slice().sort())) {
+          goal = await client.updateGoal(goal.id, goal.revision, { authorized_resources });
+          if (active.current !== client) return;
+          setUnscheduled(goal);
+        }
         const [hour, minute] = time.split(":").map(Number);
         setSaved(await client.createAutomation({
           goal_id: goal.id, goal_revision: goal.revision, timezone: "Asia/Dhaka",
@@ -134,24 +146,40 @@ export default function WeeklyBriefing({ client, project, messageId, text }: Pro
           output_language: language, run_profile: "briefing", tool_allowlist: [],
           connector_read_grant_ids: calendar ? [calendar] : [], overlap_policy: "skip",
           catchup_window_seconds: 3600, quiet_hours: { start: "22:00", end: "07:00" }, expires_at: expiry,
-        }, "weekly-schedule-" + messageId));
+        }, "weekly-schedule-" + messageId).catch(error => {
+          // A lost reply is ambiguous. Only a definite rejection allows a scope correction.
+          setUnscheduled(goal);
+          setUncertain(!(error instanceof WorkspaceError && (error.status === 422 || error.status === 429
+            || error.code === "briefing_source_subscription_unavailable" || error.code === "briefing_source_unavailable")));
+          throw error;
+        }));
       }
     } catch (e) { setError(String(e)); }
     finally { setBusy(false); }
   }
 
   if (saved) return <p role="status">{tr("সংরক্ষিত। Automations-এ অগ্রগতি দেখুন বা থামান।", "Saved. Check progress or pause in Automations.")} · {saved.state} · {saved.output_language}</p>;
+  if (uncertain) return <form onSubmit={approve} lang={bn ? "bn" : "en"}>
+    <p role="alert">{tr("সময়সূচি নিশ্চিত করা যায়নি। একই অনুরোধ আবার যাচাই করুন অথবা Automations দেখুন।",
+      "Schedule unconfirmed. Retry the same request or check Automations.")} · {due} · {language}</p>
+    {error && <p>{error}</p>}
+    <button type="submit" disabled={!ready || busy}>{tr("একই অনুরোধ পুনরায় চেষ্টা করুন", "Retry same request")}</button>
+  </form>;
   return <section className="cw-agent-run" lang={bn ? "bn" : "en"}>
     {error && <p role="alert">{error}</p>}
     {!open ? <button type="button" className="cw-secondary" disabled={busy} onClick={review}>{label}</button> :
       <form onSubmit={approve}><fieldset disabled={busy}>
         <legend>{label} · {project.name}</legend>
         {revise ? <>
-          <select aria-label="Weekly briefing" value={target} onChange={e => setTarget(e.target.value)}>
+          <select aria-label="Weekly briefing" value={target} onChange={e => { setTarget(e.target.value); setAcceptRevision(false); }}>
             <option value="">{tr("রিপোর্ট বেছে নিন", "Choose a briefing")}</option>
             {bindings.map(({ automation: a, goal }) => <option key={a.id} value={a.id}>{goal.objective} · {a.output_language} · {a.id}</option>)}
           </select>
           {!bindings.length && <p>{tr("এই প্রকল্পে সক্রিয় ঢাকা সময়ের সাপ্তাহিক রিপোর্ট নেই।", "No active Dhaka weekly briefings for this project.")}</p>}
+          {binding && changed && <label><input type="checkbox" checked={acceptRevision} onChange={e => setAcceptRevision(e.target.checked)} />
+            {tr("পরিবর্তিত লক্ষ্য ও উৎস অনুমোদন করছি", "I approve the changed goal and sources")} · {binding.automation.goal_revision} → {binding.goal.revision}
+            <br />{binding.goal.constraints.join(" · ")} · {tr("পরিকল্পনার টোকেন সীমা", "Planner token limit")} {binding.goal.budget.max_planner_tokens ?? "—"}
+          </label>}
           {binding && <p>{tr("পরবর্তী নির্ধারিত রান থেকে কার্যকর", "Applies from the next scheduled run")} · {binding.automation.timezone}
             <br />{new Date(changeDue).toLocaleString(bn ? "bn-BD" : "en-GB", { timeZone: "Asia/Dhaka" })} · {changeDue}
             <br />{tr("মেয়াদ শেষ", "Expires")} {binding.automation.expires_at} · {tr("সর্বোচ্চ রান", "Run limit")} {binding.goal.budget.max_runs}
@@ -159,6 +187,8 @@ export default function WeeklyBriefing({ client, project, messageId, text }: Pro
             <br />{binding.goal.authorized_resources.map(r => sources.find(s => s.resource_id === r.reference)?.title ?? r.reference).join(", ")}
             <br />{tr("অনুমোদিত সংযোগ", "Read grants")} {binding.automation.connector_read_grant_ids.join(", ") || "0"}</p>}
         </> : <>
+          {unscheduled && <p role="status">{tr("লক্ষ্য সংরক্ষিত। সময়সূচি তৈরি হয়নি। আবার অনুমোদন করলে একই লক্ষ্য আপডেট হবে।",
+            "Goal saved without a schedule. Approving again updates this goal.")} · {unscheduled.id}</p>}
           <label>{tr("দিন", "Weekday")}<select value={day} onChange={e => setDay(Number(e.target.value))}>
             <option value={-1}>—</option>{(bn ? bangla : english).map((d, i) => <option value={i} key={d}>{d}</option>)}
           </select></label>

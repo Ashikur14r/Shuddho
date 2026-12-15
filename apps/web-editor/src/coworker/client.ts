@@ -1222,7 +1222,7 @@ export class CoworkerClient {
   createGoal(input: PersonalGoalCreate, key: string) {
     return this.json<PersonalGoal>("/api/v1/goals", { method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": key }, body: JSON.stringify(input) });
   }
-  updateGoal(id: string, revision: number, input: Partial<Pick<PersonalGoalCreate, "objective" | "success_criteria" | "constraints" | "deadline_at" | "timezone" | "milestones" | "budget" | "next_review_at">>) {
+  updateGoal(id: string, revision: number, input: Partial<Pick<PersonalGoalCreate, "objective" | "success_criteria" | "constraints" | "deadline_at" | "timezone" | "milestones" | "budget" | "authorized_resources" | "next_review_at">>) {
     return this.json<PersonalGoal>(`/api/v1/goals/${identifier(id)}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ expected_revision: revision, ...input }) });
   }
   transitionGoal(id: string, revision: number, action: "pause" | "resume" | "cancel") {
