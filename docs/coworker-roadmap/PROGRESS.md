@@ -3882,3 +3882,25 @@ Related development evidence, separate from this branch:
 
 Review the independent drafts and recheck CI before integration. No hosted qualification,
 autonomous GitHub writer, production approval, merge, deployment or activation.
+
+## EV-08 development resume — 16 December 2026
+
+Branch fix/evolution-durable-resume-20261216 from 8153c4cef2530687829dcf3dc09d572ccb7c0e6e.
+The v1 receipt workflow always stops at review. Keep its history replay intact.
+Development hosts can register DevelopmentResumeWorkflow with the resume activity
+and provide a current owner resolver and trusted receipt lookup. Start with
+start_development on a dedicated development queue. Reuse the same experiment
+and candidate IDs. Send refresh after recording host feedback or cancellation.
+A refresh only requests a fresh read. Publication, CI, approval and lesson
+recording stay on the existing trusted paths. No production registration.
+
+Five missing-interface failures reproduced across two runs. Local command
+SHUDDHO_TEMPORAL_TESTS=true python -m pytest -q -rs tests/test_evolution*.py
+passed 261 tests, zero skipped. This includes local Temporal process loss,
+history replay, duplicate start, worker restart across simulated publication,
+delayed review, cancellation and budget exhaustion. Existing two-candidate limit,
+two activity attempts, 32 reads, one-day idle timeout and seven-day run bound.
+SQLite and a controlled GitHub host. No production DB, real approval or release.
+Exact-head CI and review are tracked on the draft. Hosted qualification and
+activation pending. Roll back by stopping new v2 admissions and draining v2
+observers while retaining v1 and existing records.
