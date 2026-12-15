@@ -181,3 +181,42 @@ def test_proactive_rejects_completed_run_without_exact_private_artifact_bundle(a
     args = proactive_inputs()
     args["runs"][0]["tool_results"][0]["summary"] = {"artifact_count": artifact_count}
     assert not adapters.proactive(**CASE, **args)["passed"]
+
+
+def canonical_writing_inputs():
+    args = writing_inputs()
+    legacy = args["response"]["suggestions"][0]
+    start, end = legacy["span_start"], legacy["span_end"]
+    args["response"]["suggestions"] = [{"originalText": legacy["original_text"],
+        "span": {"startIndex": start, "endIndex": end, "codePointStartIndex": start,
+                 "codePointEndIndex": end, "utf16StartIndex": None, "utf16EndIndex": None}}]
+    return args
+
+
+@pytest.mark.parametrize("explicit_offsets", [True, False])
+def test_writing_accepts_canonical_api_codepoint_spans(explicit_offsets):
+    args = canonical_writing_inputs()
+    span = args["response"]["suggestions"][0]["span"]
+    if explicit_offsets:
+        span.update(utf16StartIndex=span["startIndex"] + 1, utf16EndIndex=span["endIndex"] + 1)
+    else:
+        span.update(codePointStartIndex=None, codePointEndIndex=None)
+    assert adapters.writing(**CASE, **args)["passed"]
+
+
+@pytest.mark.parametrize("defect", ["primary_offset", "partial_codepoint", "wrong_utf16", "partial_utf16", "wrong_original"])
+def test_writing_rejects_inconsistent_canonical_api_spans(defect):
+    args = canonical_writing_inputs()
+    suggestion = args["response"]["suggestions"][0]
+    span = suggestion["span"]
+    if defect == "primary_offset":
+        span["startIndex"] += 1
+    elif defect == "partial_codepoint":
+        span["codePointEndIndex"] = None
+    elif defect == "wrong_utf16":
+        span.update(utf16StartIndex=span["startIndex"], utf16EndIndex=span["endIndex"])
+    elif defect == "partial_utf16":
+        span["utf16StartIndex"] = span["startIndex"] + 1
+    else:
+        suggestion["originalText"] = "receive"
+    assert not adapters.writing(**CASE, **args)["passed"]
