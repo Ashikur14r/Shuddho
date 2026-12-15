@@ -7,6 +7,7 @@ from datetime import datetime, timezone, timedelta
 from uuid import uuid4
 
 import pytest
+pytest.importorskip("temporalio", reason="Weekly readback uses the full coworker runtime")
 from sqlalchemy import select
 
 from scripts import evolution_agent_adapters as adapters
