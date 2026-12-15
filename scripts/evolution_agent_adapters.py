@@ -273,3 +273,59 @@ def proactive(*, case_id, source_revision, automation, due_at, occurrences, runs
     except (KeyError, TypeError, ValueError, AttributeError, ZoneInfoNotFoundError, OverflowError):
         pass
     return _report("proactive", case_id, source_revision, fixture, checks)
+
+
+def weekly_readback(*, client, auth, other, case_id, source_revision, automation_id, run_id,
+                    due_at, versions, task_ids, facts, language, sends):
+    """Read the owner APIs in the controlled test harness. Never follow download URLs.
+
+    The host supplies the pinned source, independent task inventory, expected
+    version IDs, fact anchors and send count. Return only redacted reports.
+    """
+    from uuid import UUID
+
+    def key(value):
+        if str(UUID(value)) != value:
+            raise ValueError("Expected a canonical resource identity.")
+        return value
+
+    def read(path):
+        response = client.get(path, headers=auth, follow_redirects=False)
+        if response.status_code != 200:
+            raise ValueError("Owner readback unavailable.")
+        return response.json()
+
+    path = "/api/v1/automations/" + key(automation_id)
+    run_path = "/api/v1/agent-runs/" + key(run_id)
+    automation = read(path)
+    history = read(path + "/history")["history"]
+    run = read(run_path)
+    if (run["id"] != run_id or automation["id"] != automation_id or automation["run_profile"] != "briefing"
+            or run["tool_allowlist"] != ["daily_plan.create"] or len(task_ids) != 1):
+        raise ValueError("Expected one private briefing on the reviewed run.")
+    task_path = "/api/v1/tasks/" + key(task_ids[0])
+    task = read(task_path)
+    if task["id"] != task_ids[0] or len(task["artifacts"]) != 4:
+        raise ValueError("Expected the complete private task.")
+    for protected in (path + "/history", run_path, task_path):
+        if client.get(protected, headers=other, follow_redirects=False).status_code not in (403, 404):
+            raise ValueError("Cross-owner read was not denied.")
+    bodies, denied = {}, {}
+    for row in task["artifacts"]:
+        aid = key(row["id"])
+        content_path = "/api/v1/artifacts/" + aid + "/content"
+        response = client.get(content_path, headers=auth, follow_redirects=False)
+        if response.status_code != 200 or response.headers.get("cache-control") != "no-store":
+            raise ValueError("Private content unavailable.")
+        bodies[aid] = response.content
+        denied[aid] = client.get(content_path, headers=other, follow_redirects=False).status_code
+    if read(path) != automation:
+        raise ValueError("Review changed during collection.")
+    timing = proactive(case_id=case_id, source_revision=source_revision, automation=automation,
+        due_at=due_at, occurrences=history, history_automation_id=automation_id, runs=[run],
+        task_ids=task_ids, versions=versions, sends=sends)
+    bundle = coworker(case_id=case_id, source_revision=source_revision, run=run, task=task,
+        readbacks=bodies, denied_status=denied, text_filename="daily-plan.txt", language=language,
+        expected_files=["daily-plan.txt", "daily-plan.docx", "daily-plan.pdf", "source-manifest.json"],
+        versions=versions, source_ids=["brief", *versions], facts=facts, sends=sends)
+    return timing, bundle

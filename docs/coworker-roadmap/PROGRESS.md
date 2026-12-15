@@ -28,6 +28,21 @@ wire the trusted owner-authorized collector to pass the automation ID from the
 actual history request, then run exact-head CI and independent review.
 SOURCE_ONLY / NO-GO; staging and production qualification remain unverified.
 
+## 15 December 2026 — EV-01/02 reviewed deliverable completion evidence
+
+Base `34daa001765c348f884496629e4c0a9bd7b3b5c3`. The reviewed multilingual
+completion guard previously trusted receipt counts without checking persisted
+owner-scoped artifact records. Require a positive integer count and exact
+agreement with the existing task artifact inventory. Preserve legacy paths.
+Isolated SQLite reproduction using the exact extracted repository method and
+minimal ORM fixtures: RED 7 failed / 2 passed; GREEN 9 passed / 0 failed / 0 skipped.
+The added repository integration regressions require full CI; local checkout
+blocked by DNS and Temporal dependencies are unavailable. No live provider,
+production operation, activation or migration. Roll back by reverting this
+bounded patch. Remaining: full multilingual customer journey including Arabic
+revision and interruption, independent send counter, and trusted evidence intake
+handoff. Exact branch checks and review are tracked on the draft PR.
+
 ## 15 December 2026 — CW-08 exact artifact revision proposal context
 
 Base `da7e9af3dfee581599a04a8b9dbdaa7cefe31bce`; branch `fix/reviewed-artifact-revision-source-catalog-20261215`. The Work proposal
@@ -49,6 +64,31 @@ PostgreSQL/Temporal interruption and fluent-language acceptance remain unverifie
 hosted mutation, provider spend, send, deployment, merge or activation. Rollback: revert
 this bounded PR. Next: operate the reviewed email-only revision and recovery journey with
 private storage and real persistence under separately authorized non-production conditions.
+
+## 15 December 2026 — CW-08 private email revision routing regression
+
+Base `05f35aeb648c32e72f99550b3e4ca2c75e55a722`; branch
+`fix/reviewed-private-email-revision-routing-20261215`. Merged-main run
+49597104214 and PR run 49595129711 each reported one failing Day 4 reviewed
+brief case (70 passed): the Arabic-only email revision objective was rejected
+as an unregistered route at conversation admission. The reviewed source pins
+and digest were already valid. Reuse `email.draft` for explicit email
+revision/translation commands, retaining the existing send/action precedence,
+work-service enablement, source validation and independent approval boundaries.
+No new tool, external action permission, schema, deployment or feature flag.
+Preserve the original failing integration test and add focused router
+regressions for four revision forms, mixed send intent, disabled capability and
+unchanged question/deletion/document routing.
+
+Local copied router blob matched main (`9b8a1d8288007b49059d2b8c1e49909f4c551638`).
+Isolated dependency-fixture harness: RED 5 failed / 8 passed; GREEN 13 passed,
+zero skips; py_compile passed. This is a manually authored development fix,
+not a product-generated Fly patch or full DB/Temporal qualification. Full Git
+checkout blocked by DNS; exact-head CI and independent review required.
+Governance still reports missing approved GitHub App inputs separately.
+No staging or production mutation, send, activation or merge. Rollback:
+revert the bounded PR. Next: qualify the original Day 4 integration case on
+exact-head CI and retain the reviewed private output acceptance journey.
 
 ## 15 December 2026 — CW-07 private result follow-up in Chat
 
@@ -3872,3 +3912,20 @@ Related development evidence, separate from this branch:
 
 Review the independent drafts and recheck CI before integration. No hosted qualification,
 autonomous GitHub writer, production approval, merge, deployment or activation.
+
+## 16 December 2026 — EV-06 owner readback and recurring recovery, PR #1110
+
+Merged main 8153c4cef2530687829dcf3dc09d572ccb7c0e6e into the draft based on
+1f2480ce0a3dec3c3929f2f82a055cb238537375. Preserved both progress entries.
+The earlier Day 4 routing failure and the adapter suite passed together on
+that combined source (124 passed). The new weekly_readback test failed with
+the collector missing. The new collector uses owner history, run, task and
+no-redirect content requests plus separate-owner denials. The focused command
+python -m pytest tests/test_evolution_agent_adapters.py tests/test_evolution_weekly_readback.py -q -rs
+passed 54 tests with zero skips. Controlled 17 and 24 December Dhaka Thursdays,
+two synthetic notes, Bangla instructions, Spanish and Arabic outputs, DOCX
+direction, replay after writing, single completion notice, no external actions,
+pause and late resume. Local storage, SQLite and deterministic inference only.
+No new permissions or deployment. Roll back by reverting this draft.
+Check current draft head and Actions on #1110. Independent review, human
+fluency, natural schedules, hosted recovery and production remain pending.
