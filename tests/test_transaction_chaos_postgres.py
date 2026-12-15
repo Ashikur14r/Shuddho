@@ -24,7 +24,7 @@ pytestmark = [
     ),
 ]
 
-from sqlalchemy import func, select, text
+from sqlalchemy import event, func, select, text
 from sqlalchemy.exc import DBAPIError
 
 from action_samples import connected
@@ -70,6 +70,12 @@ def reviewed_bound(repository, key):
 def test_postgres_parallel_duplicate_bind_and_claim_once(repository):
     services, identity, review, action, linked = reviewed_bound(repository, "cw02-postgres-replay")
     binding = review["review_binding"]
+
+    # A restarted worker may use a different session timezone from the writer.
+    @event.listens_for(repository.sessions.kw["bind"], "begin")
+    def change_reader_timezone(connection):
+        connection.exec_driver_sql("SET LOCAL TIME ZONE 'Asia/Dhaka'")
+
     with ThreadPoolExecutor(max_workers=6) as pool:
         replays = list(pool.map(
             lambda _: services.transactions.bind_external_action(
@@ -77,7 +83,8 @@ def test_postgres_parallel_duplicate_bind_and_claim_once(repository):
             ),
             range(6),
         ))
-    assert all(result == linked for result in replays)
+    for result in replays:
+        assert result == linked
     services.actions.repo.approve(identity, action["id"], action["preview_hash"])
     with ThreadPoolExecutor(max_workers=6) as pool:
         claims = list(pool.map(lambda _: services.actions.repo.claim_execution(action["id"]), range(6)))
