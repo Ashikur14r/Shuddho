@@ -103,6 +103,12 @@ export default function WeeklyBriefing({ client, project, messageId, text }: Pro
     if (busy || !ready) return;
     setBusy(true); setError("");
     try {
+      if (!revise && calendar) {
+        const { subscription } = await client.connectorReadSubscription(calendar);
+        if (active.current !== client) return;
+        if (subscription?.grant_id !== calendar || !["pending", "active", "renewing"].includes(subscription.state))
+          throw new Error(tr("ক্যালেন্ডার সিঙ্ক চালু করুন অথবা ক্যালেন্ডার সরিয়ে দিন।", "Enable calendar sync or remove this calendar."));
+      }
       if (Date.parse(revise ? changeDue : due) <= Date.now()) {
         setNow(Date.now());
         throw new Error(tr("সময় পেরিয়েছে। নতুন তারিখ যাচাই করুন।", "Review the new date. The previous time has passed."));
@@ -163,7 +169,7 @@ export default function WeeklyBriefing({ client, project, messageId, text }: Pro
           {sources.map(s => <label key={s.resource_id}><input type="checkbox" checked={documents.includes(s.resource_id)}
             disabled={documents.length >= 5 && !documents.includes(s.resource_id)}
             onChange={e => setDocuments(e.target.checked ? [...documents, s.resource_id] : documents.filter(id => id !== s.resource_id))} />{s.title}</label>)}
-          {!!grants.length && <label>{tr("ক্যালেন্ডার", "Calendar")}<select value={calendar} onChange={e => setCalendar(e.target.value)}>
+          {!!grants.length && <label>{tr("ক্যালেন্ডার", "Calendar")}<select aria-label="Calendar" value={calendar} onChange={e => setCalendar(e.target.value)}>
             <option value="">{tr("কোনোটিই নয়", "None")}</option>
             {grants.map(g => <option value={g.id} key={g.id}>{g.provider} · {g.id}</option>)}
           </select></label>}

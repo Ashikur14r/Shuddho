@@ -37,7 +37,13 @@ async function scenario(text: string, check: (tree: ReactTestRenderer, calls: an
   const client = {
     goals: async () => ({ enabled: true, goals: [goal] }),
     automations: async () => ({ enabled: true, automations: [current, { ...current, goal_id: "other", id: "other" }] }),
-    connectorReadGrants: async () => ({ enabled: true, grants: [] }),
+    connectorReadGrants: async () => ({ enabled: true, grants: ["active", "unsubscribed"].map(id => ({
+      id, state: "active", provider: "google", capability: "calendar_read", purpose: "agent_context",
+      destination: "planner_context", expires_at: "2099-01-01T00:00:00Z",
+    })) }),
+    connectorReadSubscription: async (id: string) => ({
+      subscription: id === "active" ? { grant_id: id, state: "active" } : null,
+    }),
     createGoal: async (body: any, key: string) => { calls.push(["goal", body, key]); return { ...goal, ...body }; },
     createAutomation: async (body: any, key: string) => {
       calls.push(["create", body, key]);
@@ -86,5 +92,20 @@ test("Arabic follow-up explicitly selects the project schedule and pins both rev
     await act(async () => select.props.onChange({ target: { value: "schedule" } }));
     await act(async () => tree.root.findByType("form").props.onSubmit({ preventDefault() {} }));
     assert.deepEqual(calls, [["schedule", 3, { goal_revision: 1, output_language: "ar" }]]);
+  });
+});
+
+test("review checks selected calendar sync before creating a goal", async () => {
+  await scenario(request, async (tree, calls) => {
+    await act(async () => tree.root.findAllByProps({ type: "checkbox" })[0].props.onChange({ target: { checked: true } }));
+    async function saveWith(value: string) {
+      await act(async () => tree.root.findByProps({ "aria-label": "Calendar" }).props.onChange({ target: { value } }));
+      await act(async () => tree.root.findByType("form").props.onSubmit({ preventDefault() {} }));
+    }
+    await saveWith("unsubscribed");
+    assert.equal(calls.length, 0);
+    assert.match(tree.root.findByProps({ role: "alert" }).children.join(""), /ক্যালেন্ডার/);
+    await saveWith("active");
+    assert.deepEqual(calls[1][1].connector_read_grant_ids, ["active"]);
   });
 });
