@@ -34,6 +34,10 @@ _CASES = MappingProxyType({
                              "Known worker errors have no diagnostic category.",
                              "Map confirmed worker failures without guessing on unknown codes.",
                              "tests/test_evolution_failure_unclassified.py"),
+    "worker_integrity_unclassified": ("evolution", "services/coworker/evolution_diagnosis.py",
+                                     "Two worker integrity failures lack diagnostic labels.",
+                                     "Classify only the verified source and repository result errors.",
+                                     "tests/test_evolution_worker_integrity.py"),
     "worker_limits_unclassified": ("evolution", "services/coworker/evolution_diagnosis.py",
                                    "The classifier misses Fly output and artifact size limits.",
                                    "Recognize both exact codes while keeping unknown observations unclassified.",
@@ -146,8 +150,8 @@ def _contract(value):
     if value["case_id"] in _CASES:
         case = value["case_id"]
         target, path, cause, hypothesis, test = _CASES[case]
-        # The defect is a missed classification, not an actual quota failure.
-        failure = "failure_unclassified" if case == "worker_limits_unclassified" else case
+        # The defect is a missed classification, not the worker failure itself.
+        failure = "failure_unclassified" if case in {"worker_limits_unclassified", "worker_integrity_unclassified"} else case
         return {
             "schema_version": 2, "target": target, "source_path": path,
             "evidence": value, "evidence_sha256": _digest(value),

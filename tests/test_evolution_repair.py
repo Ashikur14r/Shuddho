@@ -26,6 +26,7 @@ def trial_source(monkeypatch):
     }
 
     snippets["worker_limits_unclassified"] = snippets["failure_unclassified"]
+    snippets["worker_integrity_unclassified"] = snippets["failure_unclassified"]
 
     def source(case):
         target = repair.TARGETS[case]
@@ -42,7 +43,7 @@ def trial_source(monkeypatch):
     return source
 
 
-@pytest.mark.parametrize("case", ["normalized_span", "failure_unclassified", "worker_limits_unclassified"])
+@pytest.mark.parametrize("case", ["normalized_span", "failure_unclassified", "worker_limits_unclassified", "worker_integrity_unclassified"])
 def test_source_exact_separate_tests_and_bounded_repair(case, trial_source):
     content = trial_source(case)
     contract = repair.TARGETS[case]
@@ -69,7 +70,7 @@ def test_no_arbitrary_source_targets():
             repair.propose(case, b"x", ("failure",), previous=None)
 
 
-@pytest.mark.parametrize("case", ["normalized_span", "failure_unclassified", "worker_limits_unclassified"])
+@pytest.mark.parametrize("case", ["normalized_span", "failure_unclassified", "worker_limits_unclassified", "worker_integrity_unclassified"])
 def test_isolated_case_plan_and_cancellation(case):
     from scripts import evolution_fly_trial as trial
     from scripts.fly_stdio_profile import parse_stdio_plan, canonical_bytes, PROFILE
@@ -142,7 +143,7 @@ def _synthetic_runner(name, driver, cases, *, extra_files):
                            "network_isolated": True, "filesystem_isolated": True, "environment_sanitized": True}}
 
 
-@pytest.mark.parametrize("case", ["normalized_span", "failure_unclassified", "worker_limits_unclassified"])
+@pytest.mark.parametrize("case", ["normalized_span", "failure_unclassified", "worker_limits_unclassified", "worker_integrity_unclassified"])
 def test_review_recomputes_receipts_and_rejects_tampering(case, trial_source):
     from copy import deepcopy
     from scripts import evolution_fly_trial as trial
@@ -160,7 +161,7 @@ def test_review_recomputes_receipts_and_rejects_tampering(case, trial_source):
             trial.verified_proposal(case, data, changed)
 
 
-@pytest.mark.parametrize("case", ["normalized_span", "worker_limits_unclassified"])
+@pytest.mark.parametrize("case", ["normalized_span", "worker_limits_unclassified", "worker_integrity_unclassified"])
 def test_review_branch_is_exact_resumable_and_owner_scoped(tmp_path, trial_source, case):
     import subprocess
     pytest.importorskip("sqlalchemy")
