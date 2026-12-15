@@ -548,6 +548,25 @@ def qualify_agent_goal(
         )
 
     # Consequential connected actions are kept out of ordinary tool planning.
+    email_revision = _has_any(text, _EMAIL_REVISION_MARKERS) and not _has_any(text, _SEND_MARKERS + _ACTION_VERBS)
+    if email_revision:
+        spec = tool("email.draft")
+        if not spec.enabled(settings):
+            return _decision(
+                intent="email", complexity="single_step", execution="unsupported",
+                capability=spec.skill_id or "email", provider="none", access="write",
+                capability_available=False, confidence=0.99, fallback_policy="unsupported",
+                reason_code="capability_disabled",
+                message="The required email drafting capability is currently disabled.",
+            )
+        return _decision(
+            intent="email", complexity="single_step", execution="agent_run",
+            capability=spec.capability, tools=[spec.name], provider="coworker_model",
+            access="write", confidence=0.99, fallback_policy="deterministic_agent",
+            reason_code="registered_agent_capability",
+            message="Create a bounded private email drafting run; sending remains a separate approved action.",
+        )
+
     email_action = _has_any(text, _EMAIL_MARKERS) and _has_any(text, _SEND_MARKERS)
     calendar_action = _has_any(text, ("calendar", "schedule a meeting", "schedule meeting", "add an event", "create an event"))
     social_action = _has_any(text, ("linkedin", "facebook", "social")) and _has_any(text, ("publish", "post"))
