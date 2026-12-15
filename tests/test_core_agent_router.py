@@ -149,3 +149,46 @@ def test_informational_how_to_question_is_direct_not_transaction():
     route = qualify_agent_goal("How do I book a flight safely?", settings())
     assert route.execution == "direct_answer"
     assert route.consequential is False
+
+
+@pytest.mark.parametrize("goal", [
+    "Revise the selected original email into Arabic only",
+    "Translate the selected email into Arabic.",
+    "Rewrite the email in Bangla.",
+    "REVISE   the e-mail in Spanish.",
+])
+def test_email_revision_routes_to_private_draft(goal):
+    route = qualify_agent_goal(goal, settings())
+    assert route.execution == "agent_run"
+    assert route.capability == "email"
+    assert route.tools == ["email.draft"]
+    assert route.consequential is False
+
+
+@pytest.mark.parametrize("goal", [
+    "Revise the email and send it to the team.",
+    "Translate the email and send it to the team.",
+])
+def test_email_revision_does_not_bypass_send_approval(goal):
+    route = qualify_agent_goal(goal, settings())
+    assert route.execution == "actions"
+    assert route.consequential is True
+    assert route.tools == []
+
+
+def test_email_revision_cannot_enable_a_disabled_work_service():
+    route = qualify_agent_goal(
+        "Translate the selected email into Arabic.",
+        replace(settings(), work_services_enabled=False),
+    )
+    assert route.execution == "unsupported"
+    assert route.reason_code == "capability_disabled"
+    assert route.capability_available is False
+
+
+def test_email_revision_does_not_override_other_route_boundaries():
+    assert qualify_agent_goal("How do I translate an email into Arabic?", settings()).execution == "direct_answer"
+    assert qualify_agent_goal("Translate the email and send it via Slack.", settings()).execution == "unsupported"
+    route = qualify_agent_goal("Translate the presentation into Arabic.", settings())
+    assert route.tools == ["presentation.create"]
+    assert qualify_agent_goal("The email translation is complete.", settings()).execution == "unsupported"

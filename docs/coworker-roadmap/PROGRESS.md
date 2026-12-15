@@ -1,3 +1,23 @@
+## 15 December 2026 — CW-08 / EV-01/02 private email revision route
+
+Base `05f35aeb648c32e72f99550b3e4ca2c75e55a722`; branch `fix/private-email-revision-route-20261215`. Main CI 49597104214 failed the existing
+Day 4 test `test_revision_proposal_names_only_current_selected_artifacts_and_binds_arabic_email`
+(1 failed, 70 passed). The approved revision objective lacked a draft marker
+and was rejected by deterministic admission. Recognize explicit revise,
+rewrite and translate intent with an email marker in private tool selection
+only, after consequential routing; do not modify send/connector approval,
+feature flags, source binding, or legacy draft behavior. Extend router
+regressions, including disabled work service, explicit send, questions and
+unsupported connectors. Isolated Python harness of the email matching and
+send precedence expressions: RED 4 failed / 6 passed; GREEN 10 passed /
+0 failed / 0 skipped; harness compilation passed. Full repository suite not
+executed locally (GitHub DNS unavailable; Temporal dependency absent).
+Exact-head CI and independent review pending; this is not hosted Arabic
+generation/recovery evidence. Main governance-audit and merge gate are
+separate failed checks. No staging mutation, external send, paid inference,
+deployment, merge or activation. Rollback: revert this bounded change.
+Next: verify exact-head Day 4, then the complete multilingual recovery journey.
+
 ## 15 December 2026 — CW-08 exact artifact revision proposal context
 
 Base `da7e9af3dfee581599a04a8b9dbdaa7cefe31bce`; branch `fix/reviewed-artifact-revision-source-catalog-20261215`. The Work proposal
