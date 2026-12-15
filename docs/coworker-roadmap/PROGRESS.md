@@ -13,6 +13,27 @@ bounded patch. Remaining: full multilingual customer journey including Arabic
 revision and interruption, independent send counter, and trusted evidence intake
 handoff. Exact branch checks and review are tracked on the draft PR.
 
+## 16 December 2026 — review Dhaka project briefings from conversations
+
+PR #1113, fix/proactive-briefing-review-20261216. Base 8153c4cef2530687829dcf3dc09d572ccb7c0e6e.
+Source head 98bded37a61307e49754bdce5995e41cc23011db. Project chat offers
+a weekly review for limited Bangla and English requests. Owners select one
+to five project documents and optionally an authorized calendar. Review covers
+Dhaka time, language, private output, four runs, quiet hours and expiration.
+The same message retains its two request keys on retry. If scheduling fails
+after goal creation, the goal can remain unscheduled. Other time zones use
+Automations. An approved language change applies at the next eligible firing.
+Owners can inspect private runs through history and pause or cancel.
+
+New tests reproduced the absent component and a save without edit approval.
+npm run test --workspace @shuddho/web-editor passed 404 tests, zero skipped.
+npm run build --workspace @shuddho/web-editor passed. Local base checks
+covered 531 scheduling and adapter cases, 62 transaction safety cases and six
+notification cases without skips. See #1110 for controlled owner readback.
+Current CI and review are tracked on the draft. No live model, natural
+schedule, fluency approval, production qualification or activation. Revert
+the UI draft to roll back. Existing schedules retain their original controls.
+
 ## 15 December 2026 — CW-08 exact artifact revision proposal context
 
 Base `da7e9af3dfee581599a04a8b9dbdaa7cefe31bce`; branch `fix/reviewed-artifact-revision-source-catalog-20261215`. The Work proposal
