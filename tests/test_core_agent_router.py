@@ -149,3 +149,38 @@ def test_informational_how_to_question_is_direct_not_transaction():
     route = qualify_agent_goal("How do I book a flight safely?", settings())
     assert route.execution == "direct_answer"
     assert route.consequential is False
+
+
+@pytest.mark.parametrize("goal", [
+    "Revise the selected original email into Arabic only",
+    "Translate the selected email into Arabic.",
+    "Rewrite this email in Spanish.",
+    "Edit my existing e-mail in English.",
+])
+def test_private_email_revision_uses_existing_draft_tool(goal):
+    route = qualify_agent_goal(goal, settings())
+    assert route.execution == "agent_run"
+    assert route.capability == "email"
+    assert route.tools == ["email.draft"]
+    assert route.consequential is False
+
+
+@pytest.mark.parametrize(("goal", "execution"), [
+    ("Revise the selected email and send it.", "actions"),
+    ("Translate the email and send it via Slack.", "unsupported"),
+    ("Edit the email and delete the source.", "unsupported"),
+    ("Delete the selected email.", "unsupported"),
+    ("Explain how to translate the email.", "direct_answer"),
+    ("Edit email-settings.", "unsupported"),
+])
+def test_email_revision_does_not_expand_action_or_unknown_routes(goal, execution):
+    route = qualify_agent_goal(goal, settings())
+    assert route.execution == execution
+    assert route.tools == []
+
+
+def test_email_revision_respects_disabled_private_work_service():
+    route = qualify_agent_goal("Revise the selected email.", replace(settings(), work_services_enabled=False))
+    assert route.execution == "unsupported"
+    assert route.reason_code == "capability_disabled"
+    assert route.tools == []
