@@ -20,7 +20,7 @@ pytest.importorskip("temporalio")
 from sqlalchemy import select, func
 from test_coworker import account, container, signed_client
 from services.coworker.agent_runtime import AgentRuntime
-from services.coworker.agent_planning_model import DeepSeekAgentPlanner
+from services.coworker.agent_planning_model import DeepSeekAgentPlanner, task_brief_body
 from services.coworker.conversation_dispatch import ConversationDispatchService
 from services.coworker.conversation_repository import ConversationRepository
 from services.coworker.conversation_schemas import ConversationCreate, MessageCreate
@@ -1075,3 +1075,128 @@ def test_answer_reference_is_scoped_bounded_and_never_authorizes_work(container)
         owner, conversation["id"], second["id"], expected_sequence=14, reference_message_id=first["id"],
     ))
     assert response["state"] == "needs_input" and len(calls) == 1
+
+
+def test_revision_proposal_names_only_current_selected_artifacts_and_binds_arabic_email(container):
+    owner, conversation, messages, service, dispatch = setup(container, "revision-catalog")
+    settings = replace(service.settings, context_retrieval_enabled=True, deepseek_api_key="test-key")
+    service.settings = messages.settings = dispatch.settings = settings
+    report_id, email_id, stale_id, other_id, secret_id = (uuid4() for _ in range(5))
+    other_owner = account(container, "revision-catalog-other")
+    report_body = "নাদিয়া রহমান, ৪৮,৫০০ টাকা, ১৭ ডিসেম্বর ২০২৬".encode()
+    email_body = b"Nadia Rahman, BDT 48,500, 17 December 2026"
+    entries = [
+        (report_id, owner, "বাংলা প্রতিবেদন.docx", report_body),
+        (email_id, owner, "team-email.txt", email_body),
+        (stale_id, owner, "expired-source.txt", b"Expired"),
+        (other_id, other_owner, "foreign-private.txt", b"Foreign"),
+        (secret_id, owner, "password=synthetic-secret-value.txt", b"Synthetic label redaction"),
+    ]
+    with service.sessions.begin() as db:
+        for identifier, source_owner, filename, content in entries:
+            db.add(Artifact(id=str(identifier), owner_id=source_owner, filename=filename,
+                            content_type="text/plain", object_key=f"catalog-private/{identifier}",
+                            sha256=sha256(content).hexdigest(), byte_size=len(content),
+                            expires_at=utcnow() + timedelta(days=1)))
+    messages.append_message(owner, conversation["id"], MessageCreate(
+        text="বাংলা রিপোর্ট ও ইংরেজি ইমেইল লিখো, পাঠাবে না।",
+        client_request_key="catalog-original-message", selected_resource_ids=[report_id, stale_id, secret_id]))
+    with service.sessions.begin() as db:
+        db.get(Artifact, str(stale_id)).expires_at = utcnow() - timedelta(seconds=1)
+    latest, _ = messages.append_message(owner, conversation["id"], MessageCreate(
+        text="আগের রিপোর্টটা রেখো। শুধু ইমেইলটা আরবিতে লিখো।",
+        client_request_key="catalog-arabic-revision", selected_resource_ids=[email_id]))
+    calls = []
+
+    def respond(request):
+        body = json.loads(json.loads(request.content)["messages"][1]["content"])
+        calls.append(body)
+        assert body["allowed_source_ids"] == [str(email_id), str(report_id), str(secret_id)]
+        assert body["history"][0]["source_ids"] == [str(report_id), str(secret_id)]
+        assert body["history"][-1]["source_ids"] == [str(email_id)]
+        labels = body["history"][-1]["artifact_source_labels"]
+        assert labels[str(email_id)] == "team-email.txt"
+        assert labels[str(report_id)] == "বাংলা প্রতিবেদন.docx"
+        assert "synthetic-secret-value" not in labels[str(secret_id)]
+        assert "REDACTED" in labels[str(secret_id)]
+        assert str(other_id) not in labels and str(stale_id) not in labels
+        serialized = json.dumps(body, ensure_ascii=False)
+        assert "catalog-private/" not in serialized and "foreign-private.txt" not in serialized
+        assert "expired-source.txt" not in serialized and email_body.decode() not in serialized
+        suggestion = TaskBriefSuggestion(state="ready", brief=TaskBrief(
+            objective="Revise the selected original email into Arabic only",
+            constraints=["Keep the report unchanged", "Do not send the email"],
+            deliverables=["Team email"], output_language="ar", interaction_language="bn",
+            deliverable_languages={"Team email": "ar"}, source_ids=[email_id]))
+        return httpx.Response(200, json={
+            "choices": [{"finish_reason": "stop", "message": {"content": suggestion.model_dump_json()}}],
+            "usage": {"total_tokens": 100},
+        })
+
+    service.model = DeepSeekAgentPlanner(settings, transport=httpx.MockTransport(respond))
+    preview = asyncio.run(service.propose(owner, conversation["id"], latest["id"], expected_sequence=2))
+    assert len(calls) == 1 and preview["state"] == "ready"
+    assert preview["brief"]["deliverables"] == ["Team email"]
+    assert preview["brief"]["deliverable_languages"] == {"Team email": "ar"}
+    assert [pin["resource_id"] for pin in preview["selected_sources"]] == [str(email_id)]
+    assert preview["selected_sources"][0]["sha256"] == sha256(email_body).hexdigest()
+    with service.sessions() as db:
+        assert db.scalar(select(func.count()).select_from(AgentRun)) == 0
+        assert db.scalar(select(func.count()).select_from(AgentOutbox)) == 0
+    run, created = dispatch.dispatch(owner, conversation["id"], latest["id"], expected_sequence=2,
+                                     output_language="ar", reviewed_brief=TaskBrief.model_validate(preview["brief"]),
+                                     expected_digest=preview["canonical_digest"])
+    assert created
+    worker = container.agent.worker_run(run["run_id"])
+    assert worker["artifact_ids"] == [str(email_id)]
+    assert worker["reviewed_brief"]["brief"]["deliverable_languages"] == {"Team email": "ar"}
+    with service.sessions() as db:
+        assert db.scalar(select(func.count()).select_from(AgentOutbox)) == 1
+        assert db.get(Artifact, str(report_id)).sha256 == sha256(report_body).hexdigest()
+        assert db.get(Artifact, str(email_id)).sha256 == sha256(email_body).hexdigest()
+
+
+@pytest.mark.parametrize("change", ["expiry", "digest"])
+def test_revision_proposal_rejects_changed_current_artifact_before_inference(container, change):
+    owner, conversation, messages, service, _ = setup(container, "revision-source-" + change)
+    source_id = uuid4()
+    data = b"Original draft"
+    with service.sessions.begin() as db:
+        db.add(Artifact(id=str(source_id), owner_id=owner, filename="original-email.txt",
+                        content_type="text/plain", object_key=str(source_id),
+                        sha256=sha256(data).hexdigest(), byte_size=len(data),
+                        expires_at=utcnow() + timedelta(days=1)))
+    latest, _ = messages.append_message(owner, conversation["id"], MessageCreate(
+        text="Translate the selected email into Arabic.", client_request_key="revision-source",
+        selected_resource_ids=[source_id]))
+    with service.sessions.begin() as db:
+        artifact = db.get(Artifact, str(source_id))
+        if change == "expiry":
+            artifact.expires_at = utcnow() - timedelta(seconds=1)
+        else:
+            artifact.sha256 = "f" * 64
+
+    class NoInference:
+        async def propose_task_brief(self, history, source_ids):
+            raise AssertionError("Changed current source must not reach inference")
+
+    service.model = NoInference()
+    with pytest.raises(CoworkerError) as caught:
+        asyncio.run(service.propose(owner, conversation["id"], latest["id"], expected_sequence=1))
+    assert caught.value.code == "context_sources_changed"
+    with service.sessions() as db:
+        assert db.scalar(select(func.count()).select_from(AgentRun)) == 0
+        assert db.scalar(select(func.count()).select_from(ProviderLease)) == 0
+
+
+def test_task_brief_body_filters_unoffered_artifact_labels_and_preserves_legacy_turn_shape():
+    history = [
+        {"sequence": 1, "text": "Revise the email", "source_ids": ["allowed", "outside"],
+         "artifact_source_labels": {"allowed": "email.txt", "outside": "private.txt"}},
+        {"sequence": 2, "text": "Arabic only", "source_ids": []},
+    ]
+    payload = json.loads(task_brief_body(history, ["allowed"]))
+    assert payload["history"][0]["artifact_source_labels"] == {"allowed": "email.txt"}
+    assert payload["history"][0]["source_ids"] == ["allowed"]
+    assert payload["history"][1] == history[1]
+    assert history[0]["artifact_source_labels"]["outside"] == "private.txt"
