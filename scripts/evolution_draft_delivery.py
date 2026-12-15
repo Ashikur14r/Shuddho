@@ -143,8 +143,9 @@ def record_feedback(*, intake: EvolutionIntake, handoff: Handoff,
     exp = intake.get(*ids[:2])
     item = next((i for i in exp["candidates"] if i["id"] == c.candidate_id), None)
     _require(item is not None and item["state"] == exp["state"]
-             and exp["state"] in {"pr_opened", "ci_failed", "correction_pending", "awaiting_human_approval"},
-             "An active draft is required.")
+             and exp["state"] in {"pr_opened", "ci_failed", "correction_pending", "awaiting_human_approval",
+                                  "rejected"},
+             "An active draft or an exact rejection replay is required.")
     publication = item.get("publication", {})
     binding = publication.get("binding", {})
     _require(publication.get("status") == "published" and binding.get("repository_id") == c.repository_id
@@ -157,6 +158,7 @@ def record_feedback(*, intake: EvolutionIntake, handoff: Handoff,
     number = publication["pull_request_number"]
     observation = read_current()
     if type(observation) is CIObservation:
+        _require(exp["state"] != "rejected", "A rejected draft cannot accept CI feedback.")
         _require(observation.candidate_sha256 == handoff.candidate_sha256
                  and _positive(observation.pull_request_number) and observation.pull_request_number == number
                  and _positive(observation.run_id) and _positive(observation.run_attempt)
@@ -187,11 +189,13 @@ def record_feedback(*, intake: EvolutionIntake, handoff: Handoff,
         states = ("correction_pending",)
     digest = _digest([publication["binding_sha256"], asdict(observation)])
     start = next(i for i, e in enumerate(item["history"]) if e["state"] == "pr_opened") + 1
-    if (type(observation) is ReviewFinding and len(item["history"]) > start
+    # Preserve an earlier green observation; current negative feedback is appended.
+    if (states[-1] == "correction_pending" and len(item["history"]) > start
             and item["history"][start]["state"] == "awaiting_human_approval"):
         start += 1
     for index, state in enumerate(states, start):
-        exp = intake.checkpoint(*ids, index, state, digest)
+        exp = intake.checkpoint(*ids, index, state, digest,
+                                reject_exhausted_review=type(observation) is ReviewFinding)
     return exp["state"]
 
 

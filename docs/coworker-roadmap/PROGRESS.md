@@ -13,6 +13,28 @@ bounded patch. Remaining: full multilingual customer journey including Arabic
 revision and interruption, independent send counter, and trusted evidence intake
 handoff. Exact branch checks and review are tracked on the draft PR.
 
+## 15 December 2026 — CW-08 exact artifact revision proposal context
+
+Base `da7e9af3dfee581599a04a8b9dbdaa7cefe31bce`; branch `fix/reviewed-artifact-revision-source-catalog-20261215`. The Work proposal
+previously received opaque attachment IDs and could offer stale historical pins before
+validation. Reuse current owner/version/hash/expiry revalidation for the existing bounded
+20-source offer; fail closed before inference on changed current selections, omit invalid
+historical selections, and pass only redacted, bounded names of current selected artifacts.
+These names are untrusted metadata, not file contents, permission, or authority. A specific
+revision whose original artifact is unavailable requires clarification/reselection; the
+existing explicit attachment selector, review digest, dispatch and worker validation remain
+authoritative. No schema or release flags changed. Added controlled provider and repository
+regressions for an Arabic-only email revision with the original report left unchanged, two
+current-source revocation cases, and provider serialization scope. Local isolated copied
+selection/serialization harness (controlled revalidation boundary, not full DB/Temporal):
+RED 5 failed / 1 passed; GREEN 6 passed, zero skipped, Python 3.13.5; compile passed.
+Full Git checkout blocked by DNS and Temporal extra absent; exact-head repository CI and
+independent review pending. Actual generated Arabic output, signed-in artifact recovery,
+PostgreSQL/Temporal interruption and fluent-language acceptance remain unverified. No
+hosted mutation, provider spend, send, deployment, merge or activation. Rollback: revert
+this bounded PR. Next: operate the reviewed email-only revision and recovery journey with
+private storage and real persistence under separately authorized non-production conditions.
+
 ## 15 December 2026 — CW-07 private result follow-up in Chat
 
 Base `34daa001765c348f884496629e4c0a9bd7b3b5c3`; branch `feat/chat-verified-output-followup-20261215`. Attach an exact
