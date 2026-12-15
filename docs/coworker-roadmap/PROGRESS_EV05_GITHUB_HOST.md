@@ -75,3 +75,30 @@ Fly repair. The historical supervised trial is documented in #1099 and #1100.
 No credentials, production flags, protected evaluation, deployment or approval
 authority changed. Independent review and current CI are required. Roll back by
 reverting the implementation commits; retain existing recorded evidence.
+
+
+### Follow-up — review feedback with no correction budget
+
+The previous draft head failed ancestry because main advanced. Synchronization
+commit `3c00a6522ef2796d8dc80b80256f3ee0c82c9c79` includes the prior PR head and
+main `da7e9af3dfee581599a04a8b9dbdaa7cefe31bce`; all original PR blobs were
+preserved. The refreshed run 49533207357 passed ancestry and frontend checks
+before this follow-up.
+
+A trusted changes-requested review could leave a published candidate eligible
+for approval when both candidates were exhausted: the attempted correction
+checkpoint failed before recording the review. Reuse the existing locked
+checkpoint and terminal rejection state. An authenticated in-scope finding
+now records rejection if no correction budget remains. Identical feedback can
+replay without mutation; altered findings, CI success after rejection, and
+subsequent approval fail closed. Existing CI-failure and available-budget
+behavior is unchanged.
+
+Local copied-function fixture harness: RED 2 failed / 5 passed; GREEN 7 passed.
+The fixture substitutes the storage and trusted host boundaries; it is not a
+full checkout or hosted evaluation. Two new integration cases exercise the
+actual repository interfaces before and after a green CI result. Exact-head CI
+and independent review remain required. Update the existing draft #1103; no
+new publishing permission, deployment, production activation, protected
+evaluator changes or autonomous Fly claim. Revert the bounded follow-up to
+roll back source changes; preserve durable rejection evidence.

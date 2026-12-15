@@ -311,3 +311,36 @@ def test_current_ci_failure_after_green_with_exhausted_budget_blocks_approval(se
     assert error.value.code == "evolution_transition_conflict"
     assert host.intake.get("alice", host.eid)["candidates"][-1]["history"] == history
     assert len(host.writes) == 1
+
+
+@pytest.mark.parametrize("green", [False, True])
+def test_exhausted_review_feedback_records_rejection_and_blocks_approval(sessions, green):
+    from scripts.evolution_draft_delivery import ReviewFinding
+
+    host = Host(sessions, exhausted=True)
+    host.run()
+    passed = ci_failure(host, status="technical_passed", failed_jobs=(), workflow_conclusion="success")
+    if green:
+        assert feedback(host, passed) == "awaiting_human_approval"
+    before = host.intake.get("alice", host.eid)
+    finding = ReviewFinding(123, 87, 42, host.handoff.candidate.head_sha, "maintainer", host.path,
+                            "changes_requested", "e" * 64)
+    with pytest.raises(ValueError):
+        feedback(host, replace(finding, reviewer="unknown"))
+    assert host.intake.get("alice", host.eid) == before
+    assert feedback(host, finding) == "rejected"
+    rejected = host.intake.get("alice", host.eid)
+    history = rejected["candidates"][-1]["history"]
+    assert rejected["state"] == rejected["candidates"][-1]["state"] == "rejected"
+    assert history[:-1] == before["candidates"][-1]["history"]
+    assert history[-1]["state"] == "rejected"
+    assert feedback(host, finding) == "rejected"
+    with pytest.raises(CoworkerError):
+        feedback(host, replace(finding, comment_id=43))
+    with pytest.raises(ValueError):
+        feedback(host, passed)
+    with pytest.raises(CoworkerError) as error:
+        host.intake.checkpoint("alice", host.eid, host.cid, len(history), "approved", "a" * 64)
+    assert error.value.code == "evolution_transition_conflict"
+    assert host.intake.get("alice", host.eid) == rejected
+    assert len(rejected["candidates"]) == 2 and len(host.writes) == 1
