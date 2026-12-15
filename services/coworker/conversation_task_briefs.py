@@ -15,7 +15,8 @@ from .agent_planning_model import (
     task_brief_body,
     task_brief_messages,
 )
-from .conversation_context import require_current_selected_sources
+from .context_policy import filter_sensitive
+from .conversation_context import revalidate_selected_sources, require_current_selected_sources
 from .errors import CoworkerError
 from .memory_repository import require_current_memory_pins
 from .models import Conversation, ConversationMessage, Project, ProjectResource, Workspace
@@ -71,6 +72,33 @@ def _retain_preference(history, context_pattern, preference_pattern):
                 any(preference.start() <= mention.start() and mention.end() <= preference.end()
                     for preference in preferences) for mention in mentions)
     return False
+
+def offer_task_brief_sources(db, owner, history, known):
+    """Offer only current, previously selected pins and bounded artifact labels."""
+    recent_ids = [source_id for turn in reversed(history) for source_id in turn["source_ids"]]
+    candidates = list(dict.fromkeys([*recent_ids, *reversed(known)]))[:TASK_BRIEF_MAX_SOURCE_IDS]
+    latest_ids = set(history[-1]["source_ids"]) if history else set()
+    offered = []
+    labels = {}
+    for source_id in candidates:
+        pin = known.get(source_id)
+        result = revalidate_selected_sources(db, owner, [pin]) if pin is not None else {"active": [], "invalidated": [{}]}
+        if result["invalidated"] or len(result["active"]) != 1:
+            if source_id in latest_ids:
+                raise CoworkerError("context_sources_changed", "A selected source is unavailable or changed. Reselect it before reviewing.", 409)
+            continue
+        offered.append(source_id)
+        current = result["active"][0]
+        if current["resource_type"] == "artifact":
+            label, _ = filter_sensitive(current["filename"])
+            labels[source_id] = label[:160]
+    permitted = set(offered)
+    for turn in history:
+        turn["source_ids"] = [source_id for source_id in turn["source_ids"] if source_id in permitted]
+    if labels:
+        history[-1]["artifact_source_labels"] = labels
+    return offered
+
 
 class ConversationTaskBriefService:
     def __init__(self, sessions, settings, planner=None):
@@ -234,8 +262,7 @@ class ConversationTaskBriefService:
                     return {"state": "needs_input", "question": "Which details should this task use? Restate them in your next message.",
                             "brief": None, "canonical_digest": None}
                 referenced["referenced_answer"] = True
-        recent_ids = [source_id for turn in reversed(history) for source_id in turn["source_ids"]]
-        source_ids = list(dict.fromkeys([*recent_ids, *reversed(known)]))[:TASK_BRIEF_MAX_SOURCE_IDS]
+            source_ids = offer_task_brief_sources(db, owner, history, known)
         body = task_brief_body(history, source_ids)
         while len(history) > 1 and len(body.encode("utf-8")) > TASK_BRIEF_MAX_CONTEXT_BYTES:
             history.pop(0)
