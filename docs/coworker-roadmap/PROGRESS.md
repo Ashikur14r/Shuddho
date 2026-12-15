@@ -1,3 +1,19 @@
+## 15 December 2026 — CW-08 private email revision routing
+
+Base `05f35aeb648c32e72f99550b3e4ca2c75e55a722`; branch `fix/route-private-email-revision-20261215`. Exact-head CI for the previous artifact-catalog PR
+(#1105, merged) exposed one real failure in the new Arabic-only revision admission scenario:
+the reviewed brief validated, but the existing server-owned route classifier returned
+unsupported because it recognized email creation, not email revision. Extend only the
+existing email.draft route with explicit edit/rewrite/translate markers when an email is
+named. Add explicit no-send phrases to the draft-only markers so a negative send instruction
+cannot be mistaken for a consequential send. Keep affirmative send phrases on the existing
+ExternalAction route. No tool, schema, provider, approval, or dispatch contract changes.
+Regression cases cover English and Bangla email-only revision plus affirmative send
+precedence. Full repository CI and exact-head route evaluation pending. No hosted mutation,
+external sends, provider spend, deployment, merge or activation. Rollback: revert this
+bounded routing change. Next: rerun Day 4 reviewed admission and full route matrix, then
+verify persisted email-only revision and worker recovery.
+
 ## 15 December 2026 — CW-08 exact artifact revision proposal context
 
 Base `da7e9af3dfee581599a04a8b9dbdaa7cefe31bce`; branch `fix/reviewed-artifact-revision-source-catalog-20261215`. The Work proposal

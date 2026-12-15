@@ -149,3 +149,28 @@ def test_informational_how_to_question_is_direct_not_transaction():
     route = qualify_agent_goal("How do I book a flight safely?", settings())
     assert route.execution == "direct_answer"
     assert route.consequential is False
+
+
+@pytest.mark.parametrize("goal", [
+    "Revise the original email in Arabic only. Do not send it.",
+    "Rewrite the team email in Arabic; don't send.",
+    "Edit the email draft and keep it unsent.",
+    "আগের ইমেইলটা আরবিতে সংশোধন করো, পাঠাবে না।",
+])
+def test_email_revision_routes_to_private_drafting_without_send(goal):
+    route = qualify_agent_goal(goal, settings())
+    assert route.execution == "agent_run"
+    assert route.tools == ["email.draft"]
+    assert route.capability == "email"
+    assert route.consequential is False
+
+
+@pytest.mark.parametrize("goal", [
+    "Send this email to the finance team.",
+    "Please send the revised email now.",
+])
+def test_explicit_email_send_remains_consequential_after_revision_support(goal):
+    route = qualify_agent_goal(goal, settings())
+    assert route.execution == "actions"
+    assert route.capability == "email"
+    assert route.consequential is True

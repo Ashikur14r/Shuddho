@@ -208,6 +208,20 @@ _TRANSACTION_MARKERS = (
     "اشتر هذا",
 )
 
+_EMAIL_REVISION_MARKERS = (
+    "revise",
+    "rewrite",
+    "edit",
+    "translate",
+    "update",
+    "পরিবর্তন",
+    "সংশোধন",
+    "ترجم",
+    "عدّل",
+    "editar",
+    "revisar",
+)
+
 _EMAIL_MARKERS = (
     "email",
     "e-mail",
@@ -236,6 +250,17 @@ _SEND_MARKERS = (
 
 _DRAFT_ONLY_MARKERS = (
     "draft",
+    "do not send",
+    "don't send",
+    "do not email",
+    "not send",
+    "never send",
+    "পাঠাবে না",
+    "পাঠাবেন না",
+    "পাঠিও না",
+    "لا ترسل",
+    "no enviar",
+
     "prepare a draft",
     "write a draft",
     "ready to send",
@@ -636,7 +661,7 @@ def qualify_agent_goal(
         elif name == "email.draft":
             matched = _has_any(text, phrases) or (
                 _has_any(text, _EMAIL_MARKERS)
-                and _has_any(text, _DRAFT_ONLY_MARKERS)
+                and (_has_any(text, _DRAFT_ONLY_MARKERS) or _has_any(text, _EMAIL_REVISION_MARKERS))
             )
         else:
             matched = _has_any(text, phrases)
