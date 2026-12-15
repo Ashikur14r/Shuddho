@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
 import {
   CoworkerClient, WorkspaceError, type AssistantReply, type ConversationRecord,
-  type ConversationMessageRecord, type ConversationActivityRecord, type WorkspaceManifest, type MemoryFact, type MemoryPin, type TaskBrief, type TaskBriefPreview, type ProjectDetail, CoworkerView,
+  type Artifact, type ConversationMessageRecord, type ConversationActivityRecord, type WorkspaceManifest, type MemoryFact, type MemoryPin, type TaskBrief, type TaskBriefPreview, type ProjectDetail, CoworkerView,
 } from "./client";
 import BriefLanguages, { briefIssue, renameDeliverables } from "./BriefLanguages";
 import ConversationReply from "./ConversationReply";
 import ConversationRunStatus from "./ConversationRunStatus";
+import { readChatOutputSelection, supportsChatFilename } from "./chatOutputSelection";
 import NavigationIcon from "./WorkspaceNavigationIcon";
 import CoworkerWelcome, { RukhCompanionMark } from "./CoworkerWelcome";
 import ThemeToggle from "../components/ThemeToggle";
@@ -30,7 +31,7 @@ function chatSupportsSource(source: Record<string, unknown>, manifest: Workspace
   const document = manifest?.documents.find(item => item.version_id === id && item.available);
   const artifact = manifest?.artifacts.find(item => item.artifact_id === id && item.available);
   const name = document?.name ?? artifact?.name;
-  return Boolean(name && /\.(pdf|txt|docx|csv|xlsx|pptx)$/i.test(name));
+  return Boolean(name && supportsChatFilename(name));
 }
 
 type SubmissionIntent = "chat" | "work" | "save";
@@ -96,6 +97,14 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
   const [title, setTitle] = useState("");
   const [draft, setDraft] = useState(initialDraft);
   const [working, setWorking] = useState(false);
+  const choosingOutput = useRef(false);
+  const focusOutputComposer = useRef(false);
+  useEffect(() => {
+    if (!working && focusOutputComposer.current) {
+      focusOutputComposer.current = false;
+      composerRef.current?.focus();
+    }
+  }, [working, selectedSources]);
   const [referenceId, setReferenceId] = useState("");
   const admitting = useRef(false);
   const [briefMessageId, setBriefMessageId] = useState("");
@@ -830,6 +839,39 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
     }
   }
 
+  async function askAboutOutputFile(artifact: Artifact, receiptSignal: AbortSignal) {
+    const operation = scope.current;
+    const conversationId = selected;
+    if (!operation || !conversationId || composerDisabled || choosingOutput.current || submitting.current) return;
+    const signal = AbortSignal.any([operation.signal, receiptSignal]);
+    const isCurrent = () => scope.current === operation && selectedRef.current === conversationId && !signal.aborted;
+    if (!isCurrent()) return;
+    if (!chatAvailable || !groundedAvailable) {
+      setError("Chat with files is unavailable. Download this output or open it in Writing if available.");
+      return;
+    }
+    if (!selectedSources.includes(artifact.id) && selectedSources.length >= 5) {
+      setError("Remove a selected file before attaching this output. You can select up to five.");
+      return;
+    }
+    choosingOutput.current = true;
+    setWorking(true); setError(""); setNotice("");
+    try {
+      const result = await readChatOutputSelection(artifact, currentSignal => client.workspaceManifest(currentSignal), signal, isCurrent);
+      if (!result || !isCurrent()) return;
+      setManifest(result.manifest); setManifestError("");
+      toggleSource(result.resourceId, true);
+      setChoice("chat");
+      focusOutputComposer.current = true;
+      setNotice("File attached. Ask a question when you're ready.");
+    } catch (cause) {
+      if (isCurrent()) setError(cause instanceof Error ? cause.message : "This output could not be checked. Try again.");
+    } finally {
+      choosingOutput.current = false;
+      setWorking(false);
+    }
+  }
+
   function toggleSource(resourceId: string, checked: boolean) {
     setSelectedSources(current => checked
       ? (current.includes(resourceId) ? current : current.length < 5 ? [...current, resourceId] : current)
@@ -1089,7 +1131,9 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
                   </div>
                 </form>}
                 {linked && <ConversationRunStatus client={client} runId={linked.resource_id}
-                  eager={Boolean(activeRun) || item.id === latestRunMessageId} />}
+                  eager={Boolean(activeRun) || item.id === latestRunMessageId}
+                  onAskAboutFile={askAboutOutputFile}
+                  askAboutDisabled={composerDisabled || !capabilitiesReady || (!manifest && !manifestError)} />}
               </li>;
             })}
           </ol>}

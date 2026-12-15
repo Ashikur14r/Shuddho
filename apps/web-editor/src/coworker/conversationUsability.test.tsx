@@ -1009,3 +1009,72 @@ test("offline proposals preserve an editable objective without claiming approval
     assert.equal(data.calls.dispatches, 0);
   }, data);
 });
+
+for (const available of [true, false]) {
+  test(`Ask about a verified output ${available ? "attaches once without executing" : "rejects revoked access"}`, async () => {
+    const taskId = "10000000-0000-4000-8000-000000000001";
+    const artifact = { id: "20000000-0000-4000-8000-000000000001", filename: "বাংলা প্রতিবেদন.docx",
+      content_type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      byte_size: 200, sha256: "a".repeat(64) };
+    const source = { artifact_id: artifact.id, name: artifact.filename, sha256: artifact.sha256, available,
+      trust: "untrusted_source" as const };
+    const data = fixture([{ ...record, message_sequence: 1 }]);
+    const oldManifest = await data.client.workspaceManifest();
+    let manifestReads = 0, replies = 0, proposals = 0;
+    const history: ConversationMessageRecord[] = [{ id: "old-message", conversation_id: record.id, sequence: 1,
+      text: "Prepare a report", selected_sources: [], resource_links: [{ resource_type: "agent_run", resource_id: "run-1" }],
+      created_at: timestamp }];
+    const selectedIds: string[][] = [];
+    data.client.workspaceManifest = async () => ++manifestReads === 1 ? oldManifest : { ...oldManifest, artifacts: [source] };
+    data.client.conversationHistory = async () => ({ items: [...history] });
+    data.client.agentRun = async id => ({ id, state: "completed", final_state: "completed", message: "Ready", plan: [],
+      tool_results: [{ invocation_id: "receipt-1", tool: "document.create", status: "completed", resource_type: "task",
+        resource_id: taskId, summary: {} }] } as unknown as AgentRun);
+    Object.assign(data.client, {
+      runtimeManifest: async () => ({ capabilities: { conversation_replies: true, grounded_conversation_replies: true,
+        agent_runtime: true, runtime_v3: true } }),
+      task: async () => ({ id: taskId, state: "completed", artifacts: [artifact] }),
+      proposeConversationTaskBrief: async () => { proposals++; },
+      replyToConversationMessage: async () => { replies++; return { state: "completed", text: "The deadline is 17 December. [[src-1]]",
+        sources: [{ source_id: "src-1", label: artifact.filename, resource_type: "artifact" }] }; },
+      appendConversationMessage: async (id: string, text: string, key: string, sources: string[] = []) => {
+        data.calls.messages.push({ id, text, key }); selectedIds.push(sources);
+        const saved = { id: "follow-up", conversation_id: id, sequence: 2, text, created_at: timestamp,
+          selected_sources: sources.map(resource_id => ({ resource_id, resource_type: "artifact", sha256: artifact.sha256 })),
+          resource_links: [] };
+        history.push(saved); return saved;
+      },
+    });
+    await mount(async tree => {
+      await act(async () => tree.root.findByProps({ "aria-label": "Work" }).props.onClick());
+      await act(async () => tree.root.findByProps({ id: "cw-conversation-message" }).props.onChange({ target: { value: "Which deadline needs attention?" } }));
+      const ask = () => tree.root.findByProps({ "aria-label": "Ask about this file: " + artifact.filename });
+      await act(async () => ask().props.onClick());
+      assert.equal(manifestReads, 2);
+      assert.equal(data.calls.messages.length, 0);
+      assert.equal(data.calls.dispatches, 0);
+      assert.equal(replies, 0);
+      assert.equal(proposals, 0);
+      assert.equal(tree.root.findByProps({ id: "cw-conversation-message" }).props.value, "Which deadline needs attention?");
+      if (!available) {
+        assert.match(JSON.stringify(tree.toJSON()), /no longer available as a Chat source/);
+        assert.equal(tree.root.findAllByProps({ "aria-label": "Selected attachments" }).length, 0);
+        assert.equal(tree.root.findByProps({ "aria-label": "Work" }).props["aria-pressed"], true);
+        return;
+      }
+      assert.equal(tree.root.findByProps({ "aria-label": "Chat with Rukh" }).props["aria-pressed"], true);
+      await act(async () => ask().props.onClick());
+      assert.equal(tree.root.findAllByProps({ "aria-label": "Remove " + artifact.filename }).length, 1);
+      await act(async () => tree.root.findByProps({ "aria-label": "Remove " + artifact.filename }).props.onClick());
+      assert.equal(tree.root.findAllByProps({ "aria-label": "Selected attachments" }).length, 0);
+      await act(async () => ask().props.onClick());
+      await act(async () => tree.root.findByProps({ "aria-label": "Message composer" }).props.onSubmit({ preventDefault() {} }));
+      assert.deepEqual(selectedIds, [[artifact.id]]);
+      assert.equal(data.calls.messages.length, 1);
+      assert.equal(replies, 1);
+      assert.equal(data.calls.dispatches, 0);
+      assert.equal(proposals, 0);
+      assert.match(JSON.stringify(tree.toJSON()), /The deadline is 17 December/);
+    }, data);
+  });
+}
