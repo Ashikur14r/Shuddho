@@ -64,7 +64,7 @@ _NEXT = {
     "pr_ready": {"pr_opened"},
     "pr_opened": {"ci_failed", "correction_pending", "awaiting_human_approval"},
     "ci_failed": {"correction_pending"},
-    "awaiting_human_approval": {"approved", "correction_pending"},
+    "awaiting_human_approval": {"approved", "ci_failed", "correction_pending"},
     "approved": {"completed"},
 }
 _REPLACEABLE = {"repairing", "evaluation_rejected", "review_rejected", "correction_pending"}
