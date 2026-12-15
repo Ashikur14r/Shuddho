@@ -167,3 +167,33 @@ def test_no_receipt_after_revocation_or_supersession(sessions):
     activities = ev.DevelopmentActivities(repo, lambda *_: pytest.fail("stale lookup"),
                                           authorized_owner=lambda *_: "alice")
     assert activities.resume(identity) == "superseded"
+
+
+def test_resume_follows_selected_candidate_even_if_registered_first(sessions):
+    repo = service(sessions)
+    exp = admit(repo, value=signal())
+    first, second = str(uuid4()), str(uuid4())
+    for cid, symbol in ((first, "1"), (second, "2")):
+        repo.register_candidate("alice", exp["id"], cid, symbol * 64, exp["baseline"])
+    repo.checkpoint("alice", exp["id"], first, 0, "coding", "a" * 64)
+    lookups = []
+    def observe(eid, cid, seq):
+        lookups.append((eid, cid, seq))
+        return "alice", "testing", "b" * 64
+    activity = ev.DevelopmentActivities(repo, observe, authorized_owner=lambda *_: "alice")
+    assert activity.resume({"experiment_id": exp["id"], "candidate_id": first}) == "testing"
+    assert activity.resume({"experiment_id": exp["id"], "candidate_id": second}) == "superseded"
+    assert lookups == [(exp["id"], first, 1)]
+
+
+def test_resume_rejects_changed_candidate_set_during_lookup(sessions):
+    repo = service(sessions)
+    exp = admit(repo, value=signal())
+    cid = str(uuid4())
+    repo.register_candidate("alice", exp["id"], cid, "1" * 64, exp["baseline"])
+    def observe(*_):
+        repo.register_candidate("alice", exp["id"], str(uuid4()), "2" * 64, exp["baseline"])
+        return "alice", "coding", "c" * 64
+    activity = ev.DevelopmentActivities(repo, observe, authorized_owner=lambda *_: "alice")
+    assert activity.resume({"experiment_id": exp["id"], "candidate_id": cid}) == "superseded"
+    assert all(item["state"] == "generated" for item in repo.get("alice", exp["id"])["candidates"])

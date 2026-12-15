@@ -44,19 +44,19 @@ class DevelopmentActivities:
             owner = self.authorized_owner(exp, cid) if self.authorized_owner else None
             if not owner:
                 return "blocked"
-            snapshot = self.repo.get(owner, exp)
+            snapshot, selected, exhausted = self.repo.resume_snapshot(owner, exp)
             candidates = snapshot["candidates"]
-            if not candidates or candidates[-1]["id"] != cid:
+            item = next((c for c in candidates if c["id"] == cid), None)
+            if item is None or (selected is not None and selected != cid):
                 return "superseded"
             state = snapshot["state"]
-            if state == "ci_failed" and len(candidates) >= snapshot["candidate_limit"]:
+            if state == "candidate_generated" and item["state"] != "generated":
+                return "superseded"
+            if state == "ci_failed" and exhausted:
                 return "budget_exhausted"
             if state not in {"candidate_generated", "coding", "testing", "repairing",
                              "evaluation_pending", "evaluation_passed"}:
                 return state
-            item = candidates[-1]
-            if item["state"] == "rejected":
-                return "rejected"
             sequence = len(item.get("history", []))
             if sequence >= 16:
                 return "budget_exhausted"
@@ -69,8 +69,11 @@ class DevelopmentActivities:
                                     "evaluation_passed", "evaluation_rejected", "review_pending",
                                     "failed", "rejected"}):
                 raise ValueError
-            return self.repo.checkpoint(owner, exp, cid, sequence, step, digest)["state"]
+            return self.repo.checkpoint(owner, exp, cid, sequence, step, digest,
+                                        expected_candidates=tuple(c["id"] for c in candidates))["state"]
         except CoworkerError as error:
+            if error.code == "evolution_candidates_changed":
+                return "superseded"
             if error.code == "evolution_candidate_limit":
                 return "budget_exhausted"
             if error.code == "evolution_cancelled":
