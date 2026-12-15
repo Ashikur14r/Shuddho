@@ -9,7 +9,7 @@ import hashlib
 import hmac
 import json
 import secrets
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 from sqlalchemy import func, or_, select, update
@@ -59,12 +59,17 @@ def connection_dto(row):
             "email": row.email, "active": row.active, "created_at": iso(row.created_at)}
 
 
+def _action_time(value: datetime | None) -> str | None:
+    # A replay can read the same instant through a different PostgreSQL timezone.
+    return aware(value).astimezone(timezone.utc).isoformat() if value is not None else None
+
+
 def action_dto(row):
     return {"id": row.id, "connection_id": row.connection_id, "kind": row.kind, "state": row.state,
             "preview": row.preview, "preview_hash": row.preview_hash, "message": MESSAGES[row.state],
-            "receipt": row.receipt, "error_code": row.error_code, "created_at": iso(row.created_at),
-            "expires_at": iso(row.expires_at), "approved_at": iso(row.approved_at) if row.approved_at else None,
-            "finished_at": iso(row.finished_at) if row.finished_at else None}
+            "receipt": row.receipt, "error_code": row.error_code, "created_at": _action_time(row.created_at),
+            "expires_at": _action_time(row.expires_at), "approved_at": _action_time(row.approved_at),
+            "finished_at": _action_time(row.finished_at)}
 
 
 class ActionRepository:
@@ -1283,7 +1288,7 @@ class ActionRepository:
         with self.sessions() as db:
             row = self._action(db, owner, action_id, lock=False)
             result = action_dto(row)
-            result["audit"] = [{"action": event.action, "created_at": iso(event.created_at)} for event in db.scalars(
+            result["audit"] = [{"action": event.action, "created_at": _action_time(event.created_at)} for event in db.scalars(
                 select(AuditEvent).where(AuditEvent.owner_id == owner, AuditEvent.resource_id == action_id).order_by(AuditEvent.created_at))]
             return result
 

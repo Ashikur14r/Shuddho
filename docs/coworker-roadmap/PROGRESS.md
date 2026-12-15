@@ -129,6 +129,19 @@ Repository verification requires CI on the follow-up commit and an independent c
 - A disposable PostgreSQL 16.2 database, local Temporal and a counted provider simulator ran `SHUDDHO_TEMPORAL_TESTS=true SHUDDHO_TRANSACTION_CHAOS_POSTGRES_REQUIRED=true python -m pytest -q -rs tests/test_transaction_chaos_postgres.py tests/test_transaction_chaos_temporal.py`. Before the patch 23 passed and 1 failed. After the patch 24 passed with no failures or skips. The independent execution claim count was one.
 - No live dispatch, migration, staging qualification or activation. Roll back by reverting this serialization change and its regression test. Hosted review and release evidence remain separate.
 
+Follow-up on #1115 at `a09647abad0fa1ec06cf09075277e4439691b067`.
+The broader PostgreSQL race suite reproduced a second offset mismatch on
+the approval itself. Six callers observed two strings for one approval.
+The expanded test also failed on the original preview response. Return UTC
+for the action's timestamps and its audit entries. Preserve the original
+preview, hashes, stored values, limits and execution claims.
+
+On disposable PostgreSQL 16.2, run `python -m pytest -q -rs tests/test_coworker_postgres.py::test_simultaneous_action_previews_approvals_and_execution_claims tests/test_transaction_chaos_postgres.py`.
+All six passed without skips. The test compares the complete preview and
+approval responses, confirms one execution claim, and reads the simulated
+terminal failure and audit from Dhaka and UTC sessions. No real provider
+was contacted. Revert this follow-up to restore the previous presentation.
+
 ## 11 December 2026 — multilingual personal goals and recurring output
 
 The [Coworker specification](SPEC.md#multilingual-personal-agent-and-coworker) traces an ongoing multilingual goal through the reviewed conversation, goal, automation, Runtime v3 and verified private result. The product supports multilingual workflows. The protected Bangla and English pilot is one evaluation cohort.
