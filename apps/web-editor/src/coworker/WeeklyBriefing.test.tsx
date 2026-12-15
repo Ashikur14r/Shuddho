@@ -18,6 +18,11 @@ test("Bangla and English weekly requests are suggestions, never send permission"
   assert.equal(weeklyIntent(followup), "revise");
   assert.equal(weeklyIntent("Every Thursday at 09:00 Dhaka time make a Spanish project brief"), "create");
   assert.equal(weeklyIntent("Send this report to the team"), null);
+  assert.equal(weeklyIntent("আমার একটি প্রতিবেদন তৈরি করে দাও"), null);
+  assert.equal(weeklyIntent("Review every report and summarize the risks"), null);
+  assert.equal(weeklyIntent("Every Friday at 10:00 Europe/Paris prepare a brief"), null);
+  assert.equal(weeklyIntent("ঢাকা সম্পর্কে একটি প্রতিবেদন তৈরি করো"), null);
+  assert.equal(weeklyIntent("Review every report about Dhaka"), null);
   assert.equal(nextDhaka(4, "09:00", Date.parse("2026-12-16T22:00Z")), "2026-12-17T03:00:00.000Z");
   assert.equal(nextDhaka(4, "09:00", Date.parse("2026-12-17T03:00Z")), "2026-12-24T03:00:00.000Z");
 });

@@ -10,7 +10,11 @@ const bangla = ["রবিবার", "সোমবার", "মঙ্গলব�
 export function weeklyIntent(text: string) {
   if (!/brief|summary|report|সারাংশ|প্রতিবেদন|রিপোর্ট|ব্রিফ/i.test(text)) return null;
   if (/আগামী সপ্তাহ থেকে|from next week|starting next week/i.test(text)) return "revise";
-  if (/প্রতি|weekly|every /i.test(text)) return "create";
+  if (!/ঢাকা|\bDhaka\b/i.test(text)) return null;
+  const words = text.toLowerCase().replace(/\s+/g, " ");
+  if (/সাপ্তাহিক|প্রতি সপ্তাহ|\bweekly\b/i.test(words)
+    || bangla.some(day => words.includes("প্রতি " + day))
+    || english.some(day => words.includes("every " + day.toLowerCase()))) return "create";
   return null;
 }
 
