@@ -13,6 +13,40 @@ bounded patch. Remaining: full multilingual customer journey including Arabic
 revision and interruption, independent send counter, and trusted evidence intake
 handoff. Exact branch checks and review are tracked on the draft PR.
 
+## 16 December 2026 — CW-12 / PA-10 atomic private briefing approval
+
+Branch `fix/proactive-atomic-briefing-20261216` builds on #1113 at
+`6d3f6f2e11cb6f87c8723dbce8706d5c172d6cc9`. This supersedes the two-write
+limitation in the earlier conversation review. With no remaining automation
+slots, the earlier sequence returned HTTP 429 but increased the goal count
+from one to two. The new route first failed with 405 and four editor scenarios
+failed against the old flow.
+
+One owner-authenticated POST to `/api/v1/automations/weekly-briefing` uses
+the message ID for idempotency. The existing goal, schedule, immutable
+revisions, audit and Temporal reconciliation outbox share one transaction.
+There is no new table or scheduler. Reuse the old keys for a reviewed legacy
+goal only when its full revision snapshot matches. Exact replays use the
+original binding and return the current schedule state. The server derives
+Dhaka weekday, time, four-run limit, private tools, quiet hours and finite
+expiry from the reviewed request. Calendar access needs a successful sync
+and an unexpired subscription. Transport uncertainty freezes the submission,
+including when the next retry is throttled.
+
+Focused checks cover transaction rollback, older corrected goals, conflicts,
+replay after pause, unowned sources, expired subscriptions and six concurrent
+submissions. The tests are in the existing test_automations.py and
+test_coworker_postgres.py CI selections. A disposable local PostgreSQL 16.2
+race passed with one goal, one automation and one outbox entry. All 410
+web-editor tests passed without skips and the build succeeded. The combined
+checkout passed a controlled two-language owner readback through the new
+route and an explicit local Temporal schedule trigger and pause. The PR tracks
+the exact head, CI and review status.
+
+Keep the existing feature gates. Roll back the editor before removing the
+additive endpoint. No deployment, real calendar, live send, independent Fly
+qualification, natural staging observation or production activation occurred.
+
 ## 16 December 2026 — review Dhaka project briefings from conversations
 
 PR #1113, fix/proactive-briefing-review-20261216. Base 8153c4cef2530687829dcf3dc09d572ccb7c0e6e.

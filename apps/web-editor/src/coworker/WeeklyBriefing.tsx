@@ -43,7 +43,6 @@ export default function WeeklyBriefing({ client, project, messageId, text }: Pro
   const [bindings, setBindings] = useState<Binding[]>([]);
   const [target, setTarget] = useState("");
   const [acceptRevision, setAcceptRevision] = useState(false);
-  const [unscheduled, setUnscheduled] = useState<PersonalGoal>();
   const [uncertain, setUncertain] = useState(false);
   const [documents, setDocuments] = useState<string[]>([]);
   const [grants, setGrants] = useState<ConnectorReadGrant[]>([]);
@@ -111,11 +110,11 @@ export default function WeeklyBriefing({ client, project, messageId, text }: Pro
       if (!revise && calendar && !uncertain) {
         const { subscription } = await client.connectorReadSubscription(calendar);
         if (active.current !== client) return;
-        if (subscription?.grant_id !== calendar || !["pending", "active", "renewing"].includes(subscription.state))
+        if (subscription?.grant_id !== calendar || !["active", "renewing"].includes(subscription.state)
+          || !subscription.expires_at || !(Date.parse(subscription.expires_at) > Date.now()))
           throw new Error(tr("ক্যালেন্ডার সিঙ্ক চালু করুন অথবা ক্যালেন্ডার সরিয়ে দিন।", "Enable calendar sync or remove this calendar."));
       }
-      if (Date.parse(revise ? changeDue : due) <= Date.now()) {
-        if (uncertain) throw new Error(tr("Automations-এ সময়সূচি যাচাই করুন।", "Check the schedule in Automations before proceeding."));
+      if (!uncertain && Date.parse(revise ? changeDue : due) <= Date.now()) {
         setNow(Date.now());
         throw new Error(tr("সময় পেরিয়েছে। নতুন তারিখ যাচাই করুন।", "Review the new date. The previous time has passed."));
       }
@@ -124,35 +123,21 @@ export default function WeeklyBriefing({ client, project, messageId, text }: Pro
           goal_revision: binding.goal.revision, output_language: language,
         }));
       } else if (!revise) {
-        const authorized_resources = documents.slice().sort().map(reference => ({ kind: "document" as const, reference }));
-        let goal = unscheduled ?? await client.createGoal({
-          objective: text, timezone: "Asia/Dhaka", project_id: project.id, state: "active", deadline_at: null,
-          constraints: ["Private briefing only. Never send."], success_criteria: [], milestones: [], next_review_at: null,
-          budget: { max_runs: 4, max_planner_tokens: null },
-          authorized_resources,
-        }, "weekly-goal-" + messageId);
-        if (active.current !== client) return;
-        if (goal.state !== "active" || goal.revision !== (unscheduled?.revision ?? 1) || goal.project_id !== project.id)
-          throw new Error(tr("লক্ষ্য বদলেছে। আবার যাচাই করুন।", "The goal changed. Review it in Goals."));
-        if (unscheduled && !uncertain && JSON.stringify(goal.authorized_resources.map(r => r.reference).sort()) !== JSON.stringify(documents.slice().sort())) {
-          goal = await client.updateGoal(goal.id, goal.revision, { authorized_resources });
+        try {
+          const schedule = await client.createWeeklyBriefing({
+            objective: text, project_id: project.id, document_ids: documents.slice().sort(),
+            first_due_at: due, output_language: language, calendar_grant_id: calendar || null,
+          }, messageId);
+          if (active.current === client) setSaved(schedule);
+        } catch (failure) {
+          // Keep the exact review frozen on transport failures. A rejected transaction wrote nothing.
           if (active.current !== client) return;
-          setUnscheduled(goal);
+          const rejected = failure instanceof WorkspaceError && [400, 403, 404, 409, 422, 429].includes(failure.status);
+          const expiredReview = failure instanceof WorkspaceError && failure.code === "briefing_due_changed";
+          setUncertain(!expiredReview && (uncertain || !rejected));
+          if (expiredReview) setNow(Date.now());
+          throw failure;
         }
-        const [hour, minute] = time.split(":").map(Number);
-        setSaved(await client.createAutomation({
-          goal_id: goal.id, goal_revision: goal.revision, timezone: "Asia/Dhaka",
-          schedule: { kind: "weekly", weekdays: [days[day]], hour, minute },
-          output_language: language, run_profile: "briefing", tool_allowlist: [],
-          connector_read_grant_ids: calendar ? [calendar] : [], overlap_policy: "skip",
-          catchup_window_seconds: 3600, quiet_hours: { start: "22:00", end: "07:00" }, expires_at: expiry,
-        }, "weekly-schedule-" + messageId).catch(error => {
-          // A lost reply is ambiguous. Only a definite rejection allows a scope correction.
-          setUnscheduled(goal);
-          setUncertain(!(error instanceof WorkspaceError && (error.status === 422 || error.status === 429
-            || error.code === "briefing_source_subscription_unavailable" || error.code === "briefing_source_unavailable")));
-          throw error;
-        }));
       }
     } catch (e) { setError(String(e)); }
     finally { setBusy(false); }
@@ -187,8 +172,6 @@ export default function WeeklyBriefing({ client, project, messageId, text }: Pro
             <br />{binding.goal.authorized_resources.map(r => sources.find(s => s.resource_id === r.reference)?.title ?? r.reference).join(", ")}
             <br />{tr("অনুমোদিত সংযোগ", "Read grants")} {binding.automation.connector_read_grant_ids.join(", ") || "0"}</p>}
         </> : <>
-          {unscheduled && <p role="status">{tr("লক্ষ্য সংরক্ষিত। সময়সূচি তৈরি হয়নি। আবার অনুমোদন করলে একই লক্ষ্য আপডেট হবে।",
-            "Goal saved without a schedule. Approving again updates this goal.")} · {unscheduled.id}</p>}
           <label>{tr("দিন", "Weekday")}<select value={day} onChange={e => setDay(Number(e.target.value))}>
             <option value={-1}>—</option>{(bn ? bangla : english).map((d, i) => <option value={i} key={d}>{d}</option>)}
           </select></label>

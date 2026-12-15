@@ -18,7 +18,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import delete, inspect, select
+from sqlalchemy import delete, func, inspect, select
 
 pytest.importorskip("sqlalchemy")
 pytest.importorskip("temporalio")
@@ -29,6 +29,7 @@ from services.coworker.config import Settings
 from services.coworker.container import Container
 from services.coworker.errors import CoworkerError
 from services.coworker.migrate import upgrade
+from services.coworker.models import AuditEvent, AutomationRevision, ExternalAction, PersonalGoalRevision
 from services.coworker.models import Account, AgentRun, Automation, AutomationOccurrence, AutomationScheduleOutbox, BrowserPushDelivery, BrowserPushSubscription, Document, DocumentVersion, Notification, NotificationOutbox, PersonalGoal, Project, ProjectResource, Workspace, utcnow
 from services.coworker.web_push import WebPushSender, WebPushSubscriptionVault, b64url_encode, endpoint_fingerprint
 
@@ -3462,3 +3463,168 @@ def test_admitted_briefing_keeps_original_language_after_nonscope_goal_revision(
     run = automation_container.agent.worker_run(occurrence["run_id"])
     assert run["output_language"] == "es"
     assert run["persistent_goal_revision"] == goal["revision"]
+
+
+WEEKLY_BRIEFING_URL = "/api/v1/automations/weekly-briefing"
+WEEKLY_MESSAGE_KEY = "approved-message-123"
+
+
+def _weekly_counts(container):
+    with container.repository.sessions() as db:
+        return tuple(db.scalar(select(func.count()).select_from(model)) for model in (
+            PersonalGoal, PersonalGoalRevision, Automation, AutomationRevision,
+            AutomationScheduleOutbox, ExternalAction, AuditEvent,
+        ))
+
+
+@pytest.fixture
+def weekly_review(automation_client, automation_container):
+    client, headers = automation_client
+    auth = headers()
+    _enable_briefings(automation_container)
+    _, project, document, _ = create_project_document_goal(client, auth, automation_container)
+    due = (utcnow() + timedelta(days=1)).replace(hour=3, minute=0, second=0, microsecond=0)
+    body = {
+        "objective": "প্রতি সপ্তাহে ঢাকা সময় সকাল ৯টায় ব্যক্তিগত সারাংশ দাও।",
+        "project_id": project, "document_ids": [document],
+        "first_due_at": due.isoformat(), "output_language": "es-MX",
+    }
+    return client, auth | {"Idempotency-Key": WEEKLY_MESSAGE_KEY}, body, due
+
+
+def test_atomic_weekly_rejected_schedule_rolls_back_goal_and_allows_correction(weekly_review, automation_container):
+    client, auth, body, due = weekly_review
+    before = _weekly_counts(automation_container)
+    repo = automation_container.automations
+    settings = repo.settings
+    repo.settings = replace(settings, max_automations=0)
+    failed = client.post(WEEKLY_BRIEFING_URL, headers=auth, json=body)
+    assert failed.status_code == 429 and failed.json()["error"]["code"] == "automation_limit"
+    assert _weekly_counts(automation_container) == before
+    repo.settings = settings
+    body["objective"] += " আগে আমাকে দেখাও।"
+    result = client.post(WEEKLY_BRIEFING_URL, headers=auth, json=body)
+    assert result.status_code == 201, result.text
+    assert result.headers["Idempotent-Replayed"] == "false"
+    data = result.json()
+    assert data["schedule"] == {"kind": "weekly", "weekdays": [due.strftime("%a").lower()], "hour": 9, "minute": 0}
+    assert data["timezone"] == "Asia/Dhaka" and data["output_language"] == "es-MX"
+    assert data["goal_revision"] == 1 and data["run_profile"] == "briefing"
+    assert data["quiet_hours"] == {"start": "22:00", "end": "07:00"}
+    assert data["catchup_window_seconds"] == 3600 and data["tool_allowlist"] == []
+    goal = client.get("/api/v1/goals/" + data["goal_id"], headers=auth).json()
+    assert goal["budget"]["max_runs"] == 4
+    assert goal["objective"] == body["objective"] and goal["project_id"] == body["project_id"]
+    assert goal["authorized_resources"] == [{"kind": "document", "reference": body["document_ids"][0]}]
+    assert tuple(a-b for a, b in zip(_weekly_counts(automation_container), before)) == (1, 1, 1, 1, 1, 0, 2)
+
+
+def test_atomic_weekly_replay_recovers_same_schedule_without_reviving_paused_work(weekly_review, automation_container):
+    client, auth, body, due = weekly_review
+    first = client.post(WEEKLY_BRIEFING_URL, headers=auth, json=body)
+    assert first.status_code == 201, first.text
+    saved = first.json()
+    paused = client.post(first.headers["Location"] + "/pause", headers=auth, json={"expected_revision": 1})
+    assert paused.status_code == 200
+    before = _weekly_counts(automation_container)
+    replay = client.post(WEEKLY_BRIEFING_URL, headers=auth, json={**body, "first_due_at": due.astimezone(timezone(timedelta(hours=6))).isoformat()})
+    assert replay.status_code == 201 and replay.headers["Idempotent-Replayed"] == "true"
+    assert replay.json()["id"] == saved["id"] and replay.json()["state"] == "paused"
+    for change in ({"output_language": "ar"}, {"objective": "Another briefing"},
+                   {"first_due_at": (due + timedelta(days=7)).isoformat()}):
+        conflict = client.post(WEEKLY_BRIEFING_URL, headers=auth, json={**body, **change})
+        assert conflict.status_code == 409
+    assert _weekly_counts(automation_container) == before
+
+
+def test_atomic_weekly_invalid_or_unowned_review_never_persists(weekly_review, automation_container, automation_client):
+    client, auth, body, due = weekly_review
+    other = automation_client[1]("bob") | {"Idempotency-Key": WEEKLY_MESSAGE_KEY}
+    client.get("/api/v1/goals", headers=other)
+    before = _weekly_counts(automation_container)
+    assert client.post(WEEKLY_BRIEFING_URL, headers=other, json=body).status_code == 404
+    for change in ({"document_ids": []}, {"document_ids": body["document_ids"] * 2},
+                   {"tool_allowlist": ["email.draft"]}, {"output_language": "not a language"},
+                   {"first_due_at": due.replace(tzinfo=None).isoformat()}, {"first_due_at": due.replace(second=1).isoformat()}):
+        assert client.post(WEEKLY_BRIEFING_URL, headers=auth, json={**body, **change}).status_code == 422
+    for delta in (-2, 8):
+        invalid = client.post(WEEKLY_BRIEFING_URL, headers=auth, json={**body, "first_due_at": (due + timedelta(days=delta)).isoformat()})
+        assert invalid.status_code == 409
+    assert client.post(WEEKLY_BRIEFING_URL, headers=auth, json={**body, "calendar_grant_id": str(uuid4())}).status_code == 409
+    assert _weekly_counts(automation_container) == before
+
+
+def test_atomic_weekly_only_accepts_a_synchronized_calendar(weekly_review, automation_container):
+    from test_connector_reads import connect_read, create_grant, enable_reads
+
+    client, auth, body, _ = weekly_review
+    enable_reads(automation_container)
+    with automation_container.repository.sessions() as db:
+        owner = db.scalar(select(Account.id).where(Account.subject == "alice"))
+    for capability in ("email_read", "calendar_read"):
+        connection = connect_read(automation_container, owner, capability)
+        grant = create_grant(automation_container, owner, connection)
+        request = {**body, "calendar_grant_id": grant["id"]}
+        before = _weekly_counts(automation_container)
+        denied = client.post(WEEKLY_BRIEFING_URL, headers=auth, json=request)
+        assert denied.status_code == 409
+        assert _weekly_counts(automation_container) == before
+        reads = automation_container.connector_reads
+        asyncio.run(reads.sync(owner, grant["id"], force_full=True))
+        asyncio.run(reads.subscribe(owner, grant["id"]))
+        before = _weekly_counts(automation_container)
+        response = client.post(WEEKLY_BRIEFING_URL, headers=auth, json=request)
+        if capability == "email_read":
+            assert response.status_code == 409 and _weekly_counts(automation_container) == before
+        else:
+            assert response.status_code == 201, response.text
+            assert response.json()["connector_read_grant_ids"] == [grant["id"]]
+
+
+def test_atomic_weekly_legacy_corrected_goal_requires_exact_review_and_keeps_its_revision(weekly_review, automation_container):
+    client, auth, body, _ = weekly_review
+    original = {
+        "objective": body["objective"], "project_id": body["project_id"], "timezone": "Asia/Dhaka",
+        "constraints": ["Private briefing only. Never send."], "budget": {"max_runs": 4},
+    }
+    previous = client.post("/api/v1/goals", headers=auth | {"Idempotency-Key": "weekly-goal-" + WEEKLY_MESSAGE_KEY}, json=original)
+    assert previous.status_code == 201
+    path = previous.headers["Location"]
+    corrected = client.patch(path, headers=auth, json={
+        "expected_revision": 1,
+        "authorized_resources": [{"kind": "document", "reference": body["document_ids"][0]}],
+    })
+    assert corrected.status_code == 200 and corrected.json()["revision"] == 2
+    before = _weekly_counts(automation_container)
+    assert client.post(WEEKLY_BRIEFING_URL, headers=auth, json={**body, "objective": "Changed"}).status_code == 409
+    assert _weekly_counts(automation_container) == before
+    created = client.post(WEEKLY_BRIEFING_URL, headers=auth, json=body)
+    assert created.status_code == 201
+    assert created.json()["goal_id"] == previous.json()["id"] and created.json()["goal_revision"] == 2
+    assert client.patch(path, headers=auth, json={"expected_revision": 2, "objective": "Later change"}).status_code == 200
+    replay = client.post(WEEKLY_BRIEFING_URL, headers=auth, json=body)
+    assert replay.status_code == 201 and replay.json()["goal_revision"] == 2
+    assert replay.json()["id"] == created.json()["id"]
+
+
+def test_atomic_weekly_calendar_needs_completed_sync_and_unexpired_subscription(weekly_review, automation_container):
+    from services.coworker.models import ConnectorSubscription
+    from test_connector_reads import connect_read, create_grant, enable_reads
+
+    client, auth, body, _ = weekly_review
+    enable_reads(automation_container)
+    with automation_container.repository.sessions() as db:
+        owner = db.scalar(select(Account.id).where(Account.subject == "alice"))
+    grant = create_grant(automation_container, owner, connect_read(automation_container, owner, "calendar_read"))
+    request = {**body, "calendar_grant_id": grant["id"]}
+    reads = automation_container.connector_reads
+    subscription = asyncio.run(reads.subscribe(owner, grant["id"]))
+    before = _weekly_counts(automation_container)
+    assert client.post(WEEKLY_BRIEFING_URL, headers=auth, json=request).status_code == 409
+    assert _weekly_counts(automation_container) == before
+    asyncio.run(reads.sync(owner, grant["id"], force_full=True))
+    with automation_container.repository.sessions.begin() as db:
+        db.get(ConnectorSubscription, subscription["id"]).expires_at = utcnow() - timedelta(seconds=1)
+    before = _weekly_counts(automation_container)
+    assert client.post(WEEKLY_BRIEFING_URL, headers=auth, json=request).status_code == 409
+    assert _weekly_counts(automation_container) == before

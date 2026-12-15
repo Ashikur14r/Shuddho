@@ -1232,6 +1232,15 @@ export class CoworkerClient {
     return this.json<AgentRun>(`/api/v1/goals/${identifier(id)}/run`, { method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": key }, body: JSON.stringify({ expected_revision: revision, output_language: outputLanguage }) });
   }
   automations(signal?: AbortSignal) { return this.json<{ enabled: boolean; automations: PersonalAutomation[] }>("/api/v1/automations", { signal }); }
+  createWeeklyBriefing(input: {
+    objective: string; project_id: string; document_ids: string[]; first_due_at: string;
+    output_language: string; calendar_grant_id: string | null;
+  }, messageId: string) {
+    return this.json<PersonalAutomation>("/api/v1/automations/weekly-briefing", {
+      method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": messageId },
+      body: JSON.stringify(input),
+    });
+  }
   createAutomation(input: {
     goal_id: string; goal_revision: number; timezone: string; schedule: AutomationSchedule;
     run_profile: "goal" | "reminder" | "briefing" | "meeting" | "email" | "deadline" | "proactive"; connector_read_grant_ids: string[];

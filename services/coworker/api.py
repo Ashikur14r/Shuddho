@@ -58,7 +58,7 @@ from .transaction_schemas import (
     TransactionReviewStart,
     TransactionTermsReplace,
 )
-from .automation_schemas import AutomationCreate, AutomationPatch, AutomationTransition
+from .automation_schemas import AutomationCreate, AutomationPatch, AutomationTransition, WeeklyBriefingCreate
 from .notification_schemas import (
     BrowserPushSubscriptionDeactivate,
     BrowserPushSubscriptionUpsert,
@@ -798,6 +798,24 @@ def run_goal(
     response.headers["Location"] = f'/api/v1/agent-runs/{run["id"]}'
     response.headers["Idempotent-Replayed"] = "false" if created else "true"
     return run
+
+
+@router.post("/automations/weekly-briefing", status_code=201)
+def create_weekly_briefing(
+    payload: WeeklyBriefingCreate,
+    identity: Identity,
+    services: Services,
+    response: Response,
+    idempotency_key: Annotated[str, Header(min_length=8, max_length=112, pattern=r"^[A-Za-z0-9_.:-]+$")],
+):
+    automation, created = services.automations.create_weekly_briefing(
+        services.goals, identity.account_id, payload, idempotency_key,
+    )
+    _reconcile_personal_suggestion_delivery(services, identity.account_id)
+    response.headers["Location"] = f'/api/v1/automations/{automation["id"]}'
+    response.headers["Idempotent-Replayed"] = "false" if created else "true"
+    response.headers["ETag"] = f'"{automation["revision"]}"'
+    return automation
 
 
 @router.post("/automations", status_code=201)
