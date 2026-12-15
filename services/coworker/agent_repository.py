@@ -2629,8 +2629,15 @@ class AgentRepository:
                             invocation.run_id != run.id or step.run_id != run.id or
                             task is None or task.owner_id != run.owner_id or task.agent_run_id != run.id or
                             task.agent_step_id != step.id or task.state != "completed" or
-                            task.output_language.lower() != expected.lower() or
-                            receipt.summary.get("artifact_count", 0) < 1):
+                            task.output_language.lower() != expected.lower()):
+                        return False
+                    count = receipt.summary.get("artifact_count") if isinstance(receipt.summary, dict) else None
+                    if type(count) is not int or count < 1:
+                        return False
+                    persisted = db.scalar(select(func.count()).select_from(Artifact).where(
+                        Artifact.task_id == task.id, Artifact.owner_id == run.owner_id,
+                    ))
+                    if persisted != count:
                         return False
                     verified.add(name)
                 if verified != set(brief.deliverables):
