@@ -2507,3 +2507,13 @@ def test_weekly_briefing_parallel_retries_commit_one_goal_and_schedule(repositor
         assert db.scalar(select(func.count()).select_from(PersonalGoal).where(PersonalGoal.owner_id == user)) == 1
         assert db.scalar(select(func.count()).select_from(Automation).where(Automation.owner_id == user)) == 1
         assert db.get(AutomationScheduleOutbox, results[0][0]["id"]).desired_revision == 1
+
+    # Close only this synthetic schedule. Other dispatcher tests share this database.
+    schedule_id = results[0][0]["id"]
+    cancelled = schedules.cancel(user, schedule_id, 1)
+    schedules.reconciliation_applied(schedule_id, cancelled["revision"], enabled=False)
+    replay, created = schedules.create_weekly_briefing(goals, user, review, "weekly-message")
+    assert not created and replay["state"] == "cancelled" and replay["id"] == schedule_id
+    with repository.sessions() as db:
+        outbox = db.get(AutomationScheduleOutbox, schedule_id)
+        assert outbox.delivered and outbox.desired_revision == cancelled["revision"]

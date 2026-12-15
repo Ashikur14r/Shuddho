@@ -47,6 +47,20 @@ Keep the existing feature gates. Roll back the editor before removing the
 additive endpoint. No deployment, real calendar, live send, independent Fly
 qualification, natural staging observation or production activation occurred.
 
+Follow-up on #1116 at `eb64d00dc7ade2477180b1b75c2e287b87106509`.
+Running the new concurrency test immediately before the Temporal outage
+test on one disposable database exposed a pending synthetic schedule.
+The outage dispatcher tried to reconcile it before dispatching the test
+action. The scheduling test now cancels its own schedule, simulates the
+disabled acknowledgement and replays the original approval to verify
+that cancellation persists and reconciliation stays settled.
+
+With the disposable PostgreSQL and Temporal test settings enabled, run
+`python -m pytest -q -rs tests/test_coworker_postgres.py::test_weekly_briefing_parallel_retries_commit_one_goal_and_schedule tests/test_transaction_chaos_temporal.py::test_temporal_server_outage_preserves_approved_outbox_until_recovery`.
+Before the change one passed and one timed out. Both passed afterward
+without skips. The outage test, its time limits and production dispatcher
+are unchanged. This follow-up affects test data only.
+
 ## 16 December 2026 — review Dhaka project briefings from conversations
 
 PR #1113, fix/proactive-briefing-review-20261216. Base 8153c4cef2530687829dcf3dc09d572ccb7c0e6e.
