@@ -126,6 +126,10 @@ def writing(*, case_id, source_revision, text, expected_text, language, names, e
     fixture = dict(text=text, expected_text=expected_text, language=language, names=names, status=expected_status)
     checks = {key: False for key in ("exact_spans", "golden_text", "preserved_names", "fallback_diagnostics")}
     try:
+        # Older offline fixtures omit language. Canonical API responses must
+        # agree with the reviewed language, even when the text looks correct.
+        if "language" in response:
+            checks["language"] = isinstance(language, str) and bool(language) and response["language"] == language
         suggestions = response["suggestions"]
         corrected = response["correctedText"]
         checks["exact_spans"] = isinstance(suggestions, list) and (bool(suggestions) or text == expected_text) and all(
