@@ -3,18 +3,23 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from uuid import NAMESPACE_URL, uuid4, uuid5
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import and_, func, or_, select
+from sqlalchemy.orm import Session
 
 from .agent_schemas import AgentRunCreate
-from .automation_schemas import AutomationCreate, AutomationPatch
+from .automation_schemas import AutomationCreate, AutomationPatch, WeeklyBriefingCreate
 from .errors import CoworkerError
+from .goal_repository import GoalRepository
+from .goal_schemas import GoalCreate
 from .models import (
     Account, AgentRun, AuditEvent, Automation, AutomationOccurrence, AutomationRevision,
-    AutomationScheduleOutbox, ConnectorEvent, ConnectorReadGrant, ConnectorSnapshot, ConnectorSubscription, Notification, PersonalGoal, Workspace, utcnow,
+    AutomationScheduleOutbox, ConnectorCursor, ConnectorEvent, ConnectorReadGrant, ConnectorSnapshot,
+    ConnectorSubscription, Notification, PersonalGoal, PersonalGoalRevision, Workspace, utcnow,
 )
 from .project_scope import validate_project_document_scope
 from .repository import aware, iso, not_found
@@ -675,7 +680,80 @@ class AutomationRepository:
             outbox.delivered = False
             outbox.lease_until = None
 
-    def create(self, owner: str, request: AutomationCreate, idempotency_key: str) -> tuple[dict, bool]:
+    @staticmethod
+    def _weekly_goal(db, goals: GoalRepository, owner: str, request: GoalCreate, key: str) -> tuple[str, int]:
+        # The old two-request flow could leave a corrected goal without a schedule.
+        # Compare the complete reviewed snapshot, never silently adopt the latest version.
+        if db.scalar(select(Account.id).where(Account.id == owner).with_for_update()) is None:
+            raise not_found()
+        prior = db.scalar(select(PersonalGoal).where(
+            PersonalGoal.owner_id == owner, PersonalGoal.idempotency_key == "weekly-goal-" + key,
+        ))
+        if prior is None:
+            goal, _ = goals.create(owner, request, "weekly-goal-" + key, session=db)
+            return goal["id"], goal["revision"]
+        original = db.scalar(select(AutomationRevision.snapshot).join(
+            Automation, Automation.id == AutomationRevision.automation_id,
+        ).where(
+            Automation.owner_id == owner, Automation.goal_id == prior.id,
+            Automation.idempotency_key == "weekly-schedule-" + key,
+            AutomationRevision.owner_id == owner, AutomationRevision.revision == 1,
+        ))
+        revision = prior.revision if original is None else original.get("goal_revision")
+        approved = db.scalar(select(PersonalGoalRevision.snapshot).where(
+            PersonalGoalRevision.owner_id == owner, PersonalGoalRevision.goal_id == prior.id,
+            PersonalGoalRevision.revision == revision,
+        ))
+        if approved != request.model_dump(mode="json"):
+            raise CoworkerError("idempotency_conflict", "Review the existing goal before changing its scope.", 409)
+        return prior.id, revision
+
+    def create_weekly_briefing(self, goals: GoalRepository, owner: str, request: WeeklyBriefingCreate,
+                               message_key: str) -> tuple[dict, bool]:
+        """Commit both approvals and the Temporal reconciliation outbox in one transaction."""
+        self._require_enabled()
+        due = request.first_due_at
+        local = due.astimezone(ZoneInfo("Asia/Dhaka"))
+        day = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")[local.weekday()]
+        grant_id = request.calendar_grant_id
+        goal_request = GoalCreate(
+            objective=request.objective, project_id=request.project_id, timezone="Asia/Dhaka",
+            constraints=["Private briefing only. Never send."], budget={"max_runs": 4},
+            authorized_resources=[{"kind": "document", "reference": str(doc)}
+                                  for doc in sorted(request.document_ids)],
+        )
+        with self.sessions.begin() as db:
+            # Keep the previous client keys so an interrupted older submission can be reconciled.
+            goal_id, revision = self._weekly_goal(db, goals, owner, goal_request, message_key)
+            automation = AutomationCreate(
+                goal_id=goal_id, goal_revision=revision, timezone="Asia/Dhaka", run_profile="briefing",
+                schedule={"kind": "weekly", "weekdays": [day], "hour": local.hour, "minute": local.minute},
+                output_language=request.output_language, connector_read_grant_ids=[grant_id] if grant_id else [],
+                quiet_hours={"start": "22:00", "end": "07:00"}, expires_at=due + timedelta(days=28, seconds=-1),
+            )
+            saved, created = self.create(owner, automation, "weekly-schedule-" + message_key, session=db)
+            # An exact replay is a read of the current schedule, even after the first due time.
+            if created:
+                now = utcnow()
+                if not now < due <= now + timedelta(days=7):
+                    raise CoworkerError("briefing_due_changed", "Review the next weekly date again.", 409)
+                if grant_id and not db.scalar(select(ConnectorReadGrant.id).join(
+                    ConnectorCursor, ConnectorCursor.grant_id == ConnectorReadGrant.id,
+                ).join(ConnectorSubscription, ConnectorSubscription.grant_id == ConnectorReadGrant.id).where(
+                    ConnectorReadGrant.owner_id == owner, ConnectorReadGrant.id == str(grant_id),
+                    ConnectorReadGrant.capability == "calendar_read", ConnectorReadGrant.state == "active",
+                    ConnectorReadGrant.expires_at > now, ConnectorCursor.owner_id == owner,
+                    ConnectorCursor.state == "active", ConnectorCursor.last_sync_at.is_not(None),
+                    ConnectorCursor.connection_id == ConnectorReadGrant.connection_id,
+                    ConnectorSubscription.owner_id == owner, ConnectorSubscription.expires_at > now,
+                    ConnectorSubscription.connection_id == ConnectorReadGrant.connection_id,
+                    ConnectorSubscription.state.in_(["active", "renewing"]),
+                )):
+                    raise CoworkerError("briefing_source_unavailable", "Select a synchronized, active calendar.", 409)
+            return saved, created
+
+    def create(self, owner: str, request: AutomationCreate, idempotency_key: str, *,
+               session: Session | None = None) -> tuple[dict, bool]:
         self._require_enabled()
         if not self.settings.personal_goals_enabled or not self.settings.agent_runtime_enabled:
             raise CoworkerError("automation_dependency", "Automations require persistent goals and Agent Runtime.", 409)
@@ -687,7 +765,7 @@ class AutomationRepository:
             payload.pop("connector_read_grant_ids", None)
             payload.pop("tool_allowlist", None)
         fingerprint = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
-        with self.sessions.begin() as db:
+        with (self.sessions.begin() if session is None else nullcontext(session)) as db:
             if db.scalar(select(Account.id).where(Account.id == owner).with_for_update()) is None:
                 raise not_found()
             previous = db.scalar(select(Automation).where(

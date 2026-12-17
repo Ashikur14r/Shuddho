@@ -30,7 +30,7 @@ test("Bangla and English weekly requests are suggestions, never send permission"
 });
 
 async function scenario(text: string, check: (tree: ReactTestRenderer, calls: any[]) => Promise<void>,
-  options: { goalRevision?: number; rejectSchedule?: boolean; loseCorrected?: boolean } = {}) {
+  options: { goalRevision?: number; rejectSchedule?: boolean; loseCorrected?: boolean; throttleRetry?: boolean } = {}) {
   const calls: any[] = [];
   const goal = { id: "goal", revision: options.goalRevision ?? 1, project_id: project.id, state: "active", objective: request,
     constraints: ["Private only"], authorized_resources: [{ kind: "document", reference: "one" }], budget: { max_runs: 4 } };
@@ -45,18 +45,14 @@ async function scenario(text: string, check: (tree: ReactTestRenderer, calls: an
       destination: "planner_context", expires_at: "2099-01-01T00:00:00Z",
     })) }),
     connectorReadSubscription: async (id: string) => ({
-      subscription: id === "active" ? { grant_id: id, state: "active" } : null,
+      subscription: id === "active" ? { grant_id: id, state: "active", expires_at: "2099-01-01T00:00:00Z" } : null,
     }),
-    createGoal: async (body: any, key: string) => { calls.push(["goal", body, key]); return { ...goal, ...body }; },
-    updateGoal: async (id: string, rev: number, patch: any) => {
-      calls.push(["change", id, rev, patch]); return { ...goal, ...patch, revision: rev + 1 };
-    },
-    createAutomation: async (body: any, key: string) => {
-      calls.push(["create", body, key]);
-      if (calls.length === 2 && options.rejectSchedule) throw new WorkspaceError("Invalid", 422);
-      if (calls.length === 2) throw new Error("reply lost");
-      if (calls.length === 4 && options.loseCorrected) throw new Error("reply lost");
-      return { ...current, ...body };
+    createWeeklyBriefing: async (body: any, key: string) => {
+      calls.push(["weekly", body, key]);
+      if (calls.length === 2 && options.throttleRetry) throw new WorkspaceError("Slow down", 429);
+      if (calls.length === 1 && options.rejectSchedule) throw new WorkspaceError("Invalid", 422);
+      if (calls.length === 1 || (calls.length === 2 && options.loseCorrected)) throw new Error("reply lost");
+      return { ...current, output_language: body.output_language };
     },
     updateAutomation: async (...args: any[]) => { calls.push(args); return { ...current, output_language: "ar" }; },
   } as unknown as CoworkerClient;
@@ -80,17 +76,18 @@ test("weekly private review requires selected documents and reuses both identiti
     const submit = () => act(async () => tree.root.findByType("form").props.onSubmit({ preventDefault() {} }));
     await submit();
     await submit();
-    assert.equal(calls.length, 3);
-    assert.equal(calls[0][2], "weekly-goal-msg");
-    assert.equal(calls[1][1].goal_id, "goal");
-    assert.deepEqual(calls[1], calls[2]);
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls[0], calls[1]);
+    assert.equal(calls[0][2], "msg");
     assert.equal(calls[0][1].objective, request);
-    assert.deepEqual(calls[0][1].authorized_resources.map((x: any) => x.reference), ["one", "two"]);
-    assert.deepEqual(calls[1][1].schedule, { kind: "weekly", weekdays: ["thu"], hour: 9, minute: 0 });
-    assert.equal(calls[1][1].output_language, "es");
-    assert.equal(calls[1][1].goal_revision, 1);
-    assert.equal(calls[1][1].run_profile, "briefing");
-    assert.deepEqual(calls[1][1].tool_allowlist, []);
+    assert.deepEqual(calls[0][1].document_ids, ["one", "two"]);
+    const due = new Date(calls[0][1].first_due_at);
+    assert.equal(due.getUTCDay(), 4);
+    assert.equal(due.getUTCHours(), 3);
+    assert.equal(calls[0][1].output_language, "es");
+    assert.equal(calls[0][1].calendar_grant_id, null);
+    assert.equal(calls[0][1].project_id, "project");
+    assert.equal(calls[0][1].tool_allowlist, undefined);
   });
 });
 
@@ -106,18 +103,16 @@ test("language-only approval cannot silently accept a changed goal", async () =>
   }, { goalRevision: 2 });
 });
 
-test("correcting sources after schedule rejection updates the same unscheduled goal", async () => {
+test("correcting sources after a rejected review retries one atomic request", async () => {
   await scenario(request, async (tree, calls) => {
     for (const i of [0, 1]) {
       await act(async () => tree.root.findAllByProps({ type: "checkbox" })[i].props.onChange({ target: { checked: true } }));
       await act(async () => tree.root.findByType("form").props.onSubmit({ preventDefault() {} }));
     }
-    assert.deepEqual(calls.map(call => call[0]), ["goal", "create", "change", "create"]);
-    assert.equal(calls[2][1], "goal");
-    assert.equal(calls[2][2], 1);
-    assert.equal(calls[2][3].authorized_resources.length, 2);
-    assert.equal(calls[3][1].goal_revision, 2);
-    assert.equal(calls[3][2], calls[1][2]);
+    assert.deepEqual(calls.map(call => call[0]), ["weekly", "weekly"]);
+    assert.deepEqual(calls[0][1].document_ids, ["one"]);
+    assert.deepEqual(calls[1][1].document_ids, ["one", "two"]);
+    assert.equal(calls[0][2], calls[1][2]);
   }, { rejectSchedule: true });
 });
 
@@ -143,7 +138,7 @@ test("review checks selected calendar sync before creating a goal", async () => 
     assert.equal(calls.length, 0);
     assert.match(tree.root.findByProps({ role: "alert" }).children.join(""), /ক্যালেন্ডার/);
     await saveWith("active");
-    assert.deepEqual(calls[1][1].connector_read_grant_ids, ["active"]);
+    assert.equal(calls[0][1].calendar_grant_id, "active");
   });
 });
 
@@ -155,7 +150,20 @@ test("a lost reply after a source correction retries the same reviewed revision"
       await submit();
     }
     await submit();
-    assert.equal(calls.length, 5);
-    assert.deepEqual(calls[4], calls[3]);
+    assert.equal(calls.length, 3);
+    assert.deepEqual(calls[2], calls[1]);
   }, { rejectSchedule: true, loseCorrected: true });
+});
+
+test("rate limiting after an ambiguous reply cannot reopen the approved scope", async () => {
+  await scenario(request, async (tree, calls) => {
+    const submit = () => act(async () => tree.root.findByType("form").props.onSubmit({ preventDefault() {} }));
+    await act(async () => tree.root.findAllByProps({ type: "checkbox" })[0].props.onChange({ target: { checked: true } }));
+    await submit();
+    await submit();
+    assert.equal(tree.root.findAllByProps({ type: "checkbox" }).length, 0);
+    await submit();
+    assert.deepEqual(calls[2], calls[0]);
+    assert.equal(tree.root.findByProps({ role: "status" }).type, "p");
+  }, { throttleRetry: true });
 });
