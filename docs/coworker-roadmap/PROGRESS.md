@@ -196,6 +196,49 @@ jobs passing, governance-audit and ci-merge-gate failing, ancestry skipped. No s
 production mutation, external sends, deployment or activation. Rollback: revert this bounded
 PR. Next: exact-head CI and signed-in persistence/recovery journey.
 
+## 16 December 2026 — PR #1111 current-main merge verification
+
+Merge inputs: PR head `ecb3fcd0837c37d698c9bf006af10fa7b0671e38` and main
+`8153c4cef2530687829dcf3dc09d572ccb7c0e6e`. The conflict-free, uncommitted
+merge produced source tree `98b34e87eeaa87e3d6e2cfbb7429b6e79f584433` before
+this verification entry. Preserve the bounded read-only reconnect implementation,
+all existing frontend regressions, main's private-email routing fix/tests and both
+parents' complete progress history. All 1,797 PR paths and 1,795 main paths are
+retained; frontend source/test bytes match the original PR head, and imported
+backend source/test bytes match main. No CI, governance or capability changes.
+
+Local verification on Node 24.24.0 after `npm ci --no-audit --no-fund`:
+`npm run test --workspace @shuddho/web-editor` **412 passed, 0 failed, 0 skipped**;
+`npm run build --workspace @shuddho/web-editor` passed TypeScript, Vite and rollout
+manifest generation; `git diff --cached --check` passed. These are local source
+checks, not final published-head CI or operated recovery evidence. The merge is
+staged for review; next record the published merge head and require fresh CI and
+GitHub mergeability checks. Staging verification, production qualification and
+activation remain unchanged; no external action or deployment was performed.
+
+## 16 December 2026 — CW-07 bounded read-only progress reconnection
+
+Base `8bcc1d52909730ac9eaeacec5cfe549897e96d7b`; branch `fix/conversation-run-read-reconnect-20261216`.
+Independent UI slice; PR #1109 covers the separate multilingual completion/revision
+integration. The conversation card previously stopped polling after any read failure.
+Preserve the same run ID and owner-scoped GET API, clear stale output links on failure,
+and retry transient timeout/network/HTTP 408/500/502/503/504 failures at 5 and 10
+seconds, then expose explicit retry. Successful reads reset the consecutive-failure
+budget; terminal runs stop polling. Access denial, rate limits and wrong-run responses
+never trigger automatic retries. Navigation/client change cancels timers and fences late
+responses. No dispatch, run restart, new tool, approval, provider, migration, flag or
+deployment. Rollback: revert the bounded PR.
+
+Local Node 22 isolated tests against extracted old polling behavior: RED 3 failed,
+3 passed; GREEN 6 passed, zero skipped, strict TypeScript check of helper passed.
+Six additional React integration scenarios exercise 503/timeout recovery, account
+change and 401/403/404/429; full local checkout unavailable (GitHub DNS).
+Registered the helper suite in the existing runner. Exact-head frontend CI and
+independent review pending. This proves client-side reconnect behavior only, not
+actual PostgreSQL/Temporal worker interruption recovery, hosted multilingual quality,
+production qualification or activation. Next: exact-head frontend CI, then separately
+authorized real non-production restart evidence.
+
 ## 13 December 2026 — CW-07 / CW-08 reply handoff and multilingual review
 
 `feat/review-chat-handoffs` on #1092 at `10861e5e46d4e53a1bdb9ed95daafadb87af4f70`.

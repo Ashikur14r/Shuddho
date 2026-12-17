@@ -31,6 +31,7 @@ const tests = [
   "src/coworker/VoiceDictation.test.tsx",
   "src/coworker/ConversationReply.test.tsx",
   "src/coworker/conversationRunStatus.test.tsx",
+  "src/coworker/conversationRunPolling.test.ts",
   "src/coworker/chatOutputSelection.test.ts",
   "src/coworker/PluginsWorkspace.test.tsx",
   "src/coworker/agentSubmissionIdentity.test.tsx",
