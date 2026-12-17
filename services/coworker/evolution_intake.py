@@ -247,6 +247,13 @@ class EvolutionIntake:
         with self.sessions() as db:
             return self._snapshot(self._row(db, owner, experiment_id))
 
+    def resume_snapshot(self, owner, experiment_id):
+        """Read the selected candidate and remaining alternatives in one verified snapshot."""
+        self._enabled()
+        with self.sessions() as db:
+            row = self._row(db, owner, experiment_id)
+            return self._snapshot(row), row.selected_id, _exhausted(row)
+
     @staticmethod
     def _active(row):
         if row.state == "cancelled":
@@ -309,7 +316,8 @@ class EvolutionIntake:
             raise _failure("not_found", "Candidate not found.", 404)
 
     def checkpoint(self, owner: str, experiment_id: str, candidate_id: str, sequence: int,
-                   state: str, evidence_sha256: str, *, reject_exhausted_review: bool = False) -> dict:
+                   state: str, evidence_sha256: str, *, reject_exhausted_review: bool = False,
+                   expected_candidates: tuple[str, ...] | None = None) -> dict:
         """Append a trusted observation once. Changed evidence or a stale writer conflicts.
 
         One retest of unchanged bytes is allowed after a repair checkpoint.
@@ -326,6 +334,8 @@ class EvolutionIntake:
         with self._write() as db:
             row = self._row(db, owner, experiment_id, lock=True)
             self._active(row)
+            if expected_candidates is not None and expected_candidates != tuple(c["id"] for c in row.candidates):
+                raise _failure("evolution_candidates_changed", "Candidate registration changed during observation.")
             item = next((c for c in row.candidates if c["id"] == candidate_id), None)
             if item is None:
                 raise _failure("not_found", "Candidate not found.", 404)

@@ -1589,3 +1589,20 @@ def test_equivalent_cors_origin_entries_deduplicate_without_wildcards():
     assert _parse_allowed_origins(
         "https://APPROVED.example:443/,https://approved.example,https://approved.example:0443,*"
     ) == [*app_module.DEFAULT_ALLOWED_ORIGINS, "https://approved.example"]
+
+
+def test_evolution_writing_readback_from_local_bangla_check():
+    from scripts.evolution_agent_adapters import writing
+
+    text = "Maya আমি  আমি ভাত খাই।"
+    response = client.post("/api/check", json={"text": text, "language": "bn",
+        "options": {"includeLLM": False, "mode": "fast"}})
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["suggestions"] and any(s["ruleId"] == "REP_001" for s in payload["suggestions"])
+    # Suggestions are returned for user review. The submitted text is not auto-edited.
+    case = dict(case_id="bn-local-review", source_revision="8153c4cef2530687829dcf3dc09d572ccb7c0e6e",
+                text=text, expected_text=text, language="bn", names=["Maya"], expected_status="skipped")
+    result = writing(**case, response=payload)
+    assert result["passed"] and "Maya" not in json.dumps(result)
+    assert not writing(**case, response={**payload, "language": "en"})["passed"]
