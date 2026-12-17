@@ -2475,3 +2475,64 @@ def test_postgres_sandbox_mixed_claim_defers_busy_review_without_consuming_attem
         assert execution.claimed_by is None and execution.lease_until is None
     assert [row["id"] for row in claim()] == [reviewed["execution"]["id"]]
     service.sandbox.cancel_for_cleanup(case["owner"], reviewed["session_id"])
+
+
+def test_weekly_briefing_parallel_retries_commit_one_goal_and_schedule(repository):
+    from threading import Barrier
+
+    from services.coworker.automation_repository import AutomationRepository
+    from services.coworker.automation_schemas import WeeklyBriefingCreate
+    from services.coworker.goal_repository import GoalRepository
+    from services.coworker.models import (
+        Automation, AutomationScheduleOutbox, Document, DocumentVersion, PersonalGoal,
+        ProjectResource, Workspace,
+    )
+
+    settings = replace(
+        repository.settings, automations_enabled=True, personal_goals_enabled=True,
+        agent_runtime_enabled=True, intelligent_planner_enabled=True, agent_runtime_v3_enabled=True,
+        work_services_enabled=True, context_retrieval_enabled=True,
+    )
+    settings.validate()
+    goals = GoalRepository(repository.sessions, settings)
+    schedules = AutomationRepository(repository.sessions, settings, None, None)
+    user = owner(repository)
+    project, doc = str(uuid4()), str(uuid4())
+    with repository.sessions.begin() as db:
+        workspace = db.scalar(select(Workspace.id).where(Workspace.owner_id == user))
+        db.add(Project(id=project, owner_id=user, name="Weekly", idempotency_key="project-weekly",
+                       fingerprint="b" * 64))
+        db.add(Document(id=doc, owner_id=user, workspace_id=workspace, filename="plan.txt"))
+        db.flush()
+        db.add(ProjectResource(project_id=project, owner_id=user, resource_type="document", resource_id=doc))
+        db.add(DocumentVersion(id=str(uuid4()), document_id=doc, owner_id=user, kind="txt",
+                               state="uploaded", object_key="weekly/" + doc, sha256="f" * 64,
+                               byte_size=2, expires_at=utcnow() + timedelta(days=30)))
+
+    review = WeeklyBriefingCreate(
+        project_id=project, document_ids=[doc], objective="Prepare a private report.",
+        first_due_at=(utcnow() + timedelta(days=1)).replace(second=0, microsecond=0), output_language="es",
+    )
+    start = Barrier(6)
+    def approve(_):
+        start.wait(timeout=15)
+        return schedules.create_weekly_briefing(goals, user, review, "weekly-message")
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(approve, range(6)))
+    assert sum(created for _, created in results) == 1
+    assert len({(item["goal_id"], item["id"]) for item, _ in results}) == 1
+    with repository.sessions() as db:
+        assert db.scalar(select(func.count()).select_from(PersonalGoal).where(PersonalGoal.owner_id == user)) == 1
+        assert db.scalar(select(func.count()).select_from(Automation).where(Automation.owner_id == user)) == 1
+        assert db.get(AutomationScheduleOutbox, results[0][0]["id"]).desired_revision == 1
+
+    # Close only this synthetic schedule. Other dispatcher tests share this database.
+    schedule_id = results[0][0]["id"]
+    cancelled = schedules.cancel(user, schedule_id, 1)
+    schedules.reconciliation_applied(schedule_id, cancelled["revision"], enabled=False)
+    replay, created = schedules.create_weekly_briefing(goals, user, review, "weekly-message")
+    assert not created and replay["state"] == "cancelled" and replay["id"] == schedule_id
+    with repository.sessions() as db:
+        outbox = db.get(AutomationScheduleOutbox, schedule_id)
+        assert outbox.delivered and outbox.desired_revision == cancelled["revision"]

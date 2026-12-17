@@ -37,6 +37,7 @@ const tests = [
   "src/coworker/agentSubmissionIdentity.test.tsx",
   "src/coworker/goalRunIdentity.test.tsx",
   "src/coworker/automationLanguage.test.tsx",
+  "src/coworker/WeeklyBriefing.test.tsx",
   "src/coworker/connectorGrantAdmission.test.tsx",
   "src/coworker/pushNavigation.test.ts",
   "src/coworker/actions.test.ts",

@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+from contextlib import nullcontext
 from uuid import uuid4
 
 from sqlalchemy import func, select
+from sqlalchemy.orm import Session
 
 from .config import Settings
 from .errors import CoworkerError
@@ -93,14 +95,15 @@ class GoalRepository:
             "run_links": [{"run_id": run.id, "goal_revision": run.goal_revision, "state": run.state, "created_at": iso(run.created_at)} for run in runs],
         }
 
-    def create(self, owner: str, request: GoalCreate, idempotency_key: str) -> tuple[dict, bool]:
+    def create(self, owner: str, request: GoalCreate, idempotency_key: str, *,
+               session: Session | None = None) -> tuple[dict, bool]:
         self._require_enabled()
         payload = request.model_dump(mode="json")
         # Keep pre-project idempotency keys replayable for legacy clients.
         if request.project_id is None:
             payload.pop("project_id", None)
         fingerprint = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
-        with self.sessions.begin() as db:
+        with (self.sessions.begin() if session is None else nullcontext(session)) as db:
             if db.scalar(select(Account.id).where(Account.id == owner).with_for_update()) is None:
                 raise not_found()
             previous = db.scalar(select(PersonalGoal).where(PersonalGoal.owner_id == owner, PersonalGoal.idempotency_key == idempotency_key))

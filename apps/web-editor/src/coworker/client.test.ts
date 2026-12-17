@@ -848,3 +848,29 @@ test("task dispatch binds exact memory versions, including an explicit empty sel
     globalThis.fetch = original;
   }
 });
+
+test("a reviewed briefing submits one authenticated owner request with the conversation message key", async () => {
+  const original = globalThis.fetch;
+  const calls: { url: string; options?: RequestInit }[] = [];
+  globalThis.fetch = (async (url, options) => {
+    calls.push({ url: String(url), options });
+    return Response.json({ id: "schedule", goal_revision: 1 }, { status: 201 });
+  }) as typeof fetch;
+  try {
+    const client = new CoworkerClient("/backend", async () => "owner-session");
+    const reviewed = {
+      objective: "সাপ্তাহিক সারাংশ", project_id: "00000000-0000-4000-8000-000000000001",
+      document_ids: ["00000000-0000-4000-8000-000000000002"],
+      calendar_grant_id: null, output_language: "es-MX", first_due_at: "2026-12-17T03:00:00.000Z",
+    };
+    assert.equal((await client.createWeeklyBriefing(reviewed, "weekly-owner-message")).id, "schedule");
+    assert.equal(calls.length, 1);
+    const [{ url, options }] = calls;
+    assert.equal(url, "/backend/api/v1/automations/weekly-briefing");
+    assert.equal(options?.method, "POST");
+    assert.equal(new Headers(options?.headers).get("Idempotency-Key"), "weekly-owner-message");
+    assert.equal(new Headers(options?.headers).get("Authorization"), "Bearer owner-session");
+    assert.deepEqual(JSON.parse(String(options?.body)), reviewed);
+    assert.equal(options?.redirect, "error");
+  } finally { globalThis.fetch = original; }
+});

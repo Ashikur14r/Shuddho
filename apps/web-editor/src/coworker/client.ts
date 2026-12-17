@@ -1222,7 +1222,7 @@ export class CoworkerClient {
   createGoal(input: PersonalGoalCreate, key: string) {
     return this.json<PersonalGoal>("/api/v1/goals", { method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": key }, body: JSON.stringify(input) });
   }
-  updateGoal(id: string, revision: number, input: Partial<Pick<PersonalGoalCreate, "objective" | "success_criteria" | "constraints" | "deadline_at" | "timezone" | "milestones" | "budget" | "next_review_at">>) {
+  updateGoal(id: string, revision: number, input: Partial<Pick<PersonalGoalCreate, "objective" | "success_criteria" | "constraints" | "deadline_at" | "timezone" | "milestones" | "budget" | "authorized_resources" | "next_review_at">>) {
     return this.json<PersonalGoal>(`/api/v1/goals/${identifier(id)}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ expected_revision: revision, ...input }) });
   }
   transitionGoal(id: string, revision: number, action: "pause" | "resume" | "cancel") {
@@ -1232,6 +1232,15 @@ export class CoworkerClient {
     return this.json<AgentRun>(`/api/v1/goals/${identifier(id)}/run`, { method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": key }, body: JSON.stringify({ expected_revision: revision, output_language: outputLanguage }) });
   }
   automations(signal?: AbortSignal) { return this.json<{ enabled: boolean; automations: PersonalAutomation[] }>("/api/v1/automations", { signal }); }
+  createWeeklyBriefing(input: {
+    objective: string; project_id: string; document_ids: string[]; first_due_at: string;
+    output_language: string; calendar_grant_id: string | null;
+  }, messageId: string) {
+    return this.json<PersonalAutomation>("/api/v1/automations/weekly-briefing", {
+      method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": messageId },
+      body: JSON.stringify(input),
+    });
+  }
   createAutomation(input: {
     goal_id: string; goal_revision: number; timezone: string; schedule: AutomationSchedule;
     run_profile: "goal" | "reminder" | "briefing" | "meeting" | "email" | "deadline" | "proactive"; connector_read_grant_ids: string[];
@@ -1242,6 +1251,7 @@ export class CoworkerClient {
     return this.json<PersonalAutomation>("/api/v1/automations", { method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": key }, body: JSON.stringify(input) });
   }
   updateAutomation(id: string, revision: number, input: {
+    goal_revision?: number; output_language?: string;
     schedule?: AutomationSchedule; quiet_hours?: { start: string; end: string } | null;
     timezone?: string; tool_allowlist?: PersonalAutomation["tool_allowlist"];
     connector_read_grant_ids?: string[];

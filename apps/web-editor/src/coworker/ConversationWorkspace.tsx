@@ -3,6 +3,7 @@ import {
   CoworkerClient, WorkspaceError, type AssistantReply, type ConversationRecord,
   type Artifact, type ConversationMessageRecord, type ConversationActivityRecord, type WorkspaceManifest, type MemoryFact, type MemoryPin, type TaskBrief, type TaskBriefPreview, type ProjectDetail, CoworkerView,
 } from "./client";
+import WeeklyBriefing, { weeklyIntent } from "./WeeklyBriefing";
 import BriefLanguages, { briefIssue, renameDeliverables } from "./BriefLanguages";
 import ConversationReply from "./ConversationReply";
 import ConversationRunStatus from "./ConversationRunStatus";
@@ -568,6 +569,10 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
         if (!operation.signal.aborted) setNotice("Message saved. Reconnecting to conversation history…");
       });
       if (operation.signal.aborted || selectedRef.current !== conversationId) return;
+      if (projectId && projectContext?.id === projectId && weeklyIntent(text) && intent === "work") {
+        // A repeating request needs explicit scope and schedule review before admission.
+        return;
+      }
       if (intent === "chat") await askForReply(savedMessage);
       else if (intent === "work") await requestBrief(savedMessage, referenceId || undefined);
       else setNotice("Message saved. Choose Start task when you are ready.");
@@ -1017,6 +1022,9 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
                   {run && <span role="status">Agent {run.state}: {run.detail}</span>}
                 </div>
                 </div>
+                {projectContext && projectContext.id === projectId && item.sequence === selectedConversation?.message_sequence &&
+                  projectContext.resources.some(r => r.resource_type === "conversation" && r.resource_id === item.conversation_id) &&
+                  <WeeklyBriefing key={projectContext.id + ":" + projectContext.revision + ":" + item.id} client={client} project={projectContext} messageId={item.id} text={item.text} />}
                 {(item.assistant_reply || replyingId === item.id || replyErrors[item.id]) && <ConversationReply reply={item.assistant_reply}
                   pending={replyingId === item.id} error={replyErrors[item.id]} disabled={composerDisabled}
                   grounded={item.selected_sources.length > 0} retry={() => { void askForReply(item, true); }}
