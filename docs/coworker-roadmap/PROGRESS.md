@@ -1,3 +1,33 @@
+## 16 December 2026 — EV-06 Proactive adapter for owner-scoped automation history
+
+Main baseline `05f35aeb648c32e72f99550b3e4ca2c75e55a722`. The existing
+`AutomationRepository.history(owner, automation_id)` returns bounded,
+owner-scoped history rows (`occurrence_id`, `automation_revision`,
+`trigger_type`, `trigger_event_id`, `trigger_snapshot_id`, `due_at`,
+`occurrence_state`, `run_id`, `run_state`); it does not return
+`automation_id` on each row or the run's goal/source evidence. The EV-06
+Proactive adapter previously accepted only a different synthetic occurrence
+shape. Add an optional, explicitly supplied request-scope binding and validate
+the real history row shape, scheduled trigger (no event/meeting IDs), accepted
+state, matching run state, exact observed due instant and unique occurrence at
+that instant. Preserve the legacy adapter input contract. The history endpoint
+is bounded, so absence from its response is not treated as proof of global
+uniqueness. Added Spanish/Arabic history acceptance, previous-occurrence,
+scope mismatch, duplicate due, stale revision, trigger confusion, malformed
+history, run mismatch and no-send regressions.
+
+Exact fetched-source blobs: adapter `cf4005a8043d431a605887624b5aae3de78f52d3`;
+tests `b922e28aabf11e2958c4a8084c805b7fd3379202`. Local focused tests on
+those exact source contents: 53 passed, zero failed/skipped; Python compile
+passed. This is synthetic adapter verification, not an authenticated database
+readback or a real Temporal schedule firing. Full checkout unavailable because
+GitHub DNS resolution fails in the local environment; full repository suite
+and exact-head CI pending. No hosted mutation, provider call, external send,
+deployment, merge or activation. Rollback: revert this bounded PR. Next:
+wire the trusted owner-authorized collector to pass the automation ID from the
+actual history request, then run exact-head CI and independent review.
+SOURCE_ONLY / NO-GO; staging and production qualification remain unverified.
+
 ## 15 December 2026 — EV-01/02 reviewed deliverable completion evidence
 
 Base `34daa001765c348f884496629e4c0a9bd7b3b5c3`. The reviewed multilingual
@@ -167,6 +197,26 @@ Existing conversation, reply and Runtime v3 gates apply. No activation or deploy
 Revert the PR to roll back. Next connect answer handoff, multilingual review and private results.
 Published head and CI are tracked on the draft. Staging and production remain unqualified.
 
+## 16 December 2026 — EV-07 reviewed worker integrity diagnosis trial
+
+Branch fix/evolution-worker-integrity-diagnosis-20261216 on 8153c4cef2530687829dcf3dc09d572ccb7c0e6e.
+Both sandbox_source_integrity_failed and sandbox_repository_result_invalid
+returned no diagnostic category. Two development case tests failed before
+implementation. Reuse the immutable classifier fixture in the Fly image,
+the existing trusted supervisor and the two-attempt inert proposer. Only
+the classifier and its regression test are eligible candidate files.
+The original source digest and unchanged evaluator remain required.
+
+SHUDDHO_TEMPORAL_TESTS=true python -m pytest -q -rs tests/test_evolution*.py
+tests/test_fly_stdio_repository.py passed 336 tests. Expanded repair,
+intake, integrity trial and Fly evaluation checks passed 66 with no skips.
+These results cover the development harness. No claim of an independently
+qualified classifier change. The local host lacks the required worker image,
+dedicated sandbox identity and AppArmor profile. The authorized operator
+must run image qualification on the pinned source and obtain an independent
+evaluation and review before a separate candidate draft. No verified lesson
+or activation. Revert this trial to roll back. Check CI on the draft.
+
 ## 12 December 2026 — EV-05 exact draft CI feedback observation
 
 Base `7ea22d9146445ea70fe3dbb3ddb7992354bb3f3d` (merged #1083). Add a one-shot default-off trusted-host read adapter over the reviewed Handoff, existing exact-PR CI selector and CI scope rules. Bind repository, base/head/test-merge SHA, run and attempt, and complete unique jobs; reread the selected run and draft before returning. Report technical failure separately from governance/review outcomes; no correction or release authority. Test-first local RED 22 failures for missing adapter; GREEN 22 passed; combined exact copied handoff regressions 60 passed, zero skips, Python 3.13.5. Four dependency blobs and existing handoff test blob matched main. Full Git checkout blocked by DNS; no full repository suite or live Evolution credential/worker qualification. Actual historical PR #1083 API readbacks confirmed attempt/job identity fields; seven jobs succeeded, governance audit skipped. Independent review and exact-head CI pending. EV-01/02 experiment persistence remains in #1084; authenticated intake, durable claim, separate publisher and bounded correction integration remain incomplete. No runtime registration, feature activation or deployment. Rollback: revert this bounded PR.
@@ -190,6 +240,26 @@ Local Node 22.16.0/TypeScript transpileModule checks on the fetched source blobs
 [PR #1076](https://github.com/rumman52/Shuddho/pull/1076) reproduced one failing application test at `e3bf551c69035b86b311dfce5d848f00b702654a`. `TaskBrief` rejected the interaction language, source languages, timezone and per-deliverable language mapping. The reviewed brief now validates those optional fields and binds them into the approval digest. Historical briefs keep their original digest. Six focused schema tests cover the original failure, a revised language changing the digest, and invalid context.
 
 Repository verification requires CI on the follow-up commit and an independent current-head approval. Per-step language enforcement, private artifact restart recovery and Arabic preview remain to be implemented and verified. Staging and production qualification remain pending.
+
+## 16 December 2026 — CW-02 / TX-05 consistent ExternalAction replay
+
+- Base `8153c4cef2530687829dcf3dc09d572ccb7c0e6e`. A new binding returned a UTC creation time. PostgreSQL readbacks in Asia/Dhaka represented that instant with a different offset, breaking equality across six parallel retries. Reproduced on a Dhaka database and a UTC database with Dhaka readers.
+- Normalize only the execution link's serialized creation time to UTC. Keep approval terms, digests, storage, claim counts and uncertain outcome recovery unchanged. Exercise the reader's transaction-local timezone and compare each replay in the existing concurrency regression.
+- A disposable PostgreSQL 16.2 database, local Temporal and a counted provider simulator ran `SHUDDHO_TEMPORAL_TESTS=true SHUDDHO_TRANSACTION_CHAOS_POSTGRES_REQUIRED=true python -m pytest -q -rs tests/test_transaction_chaos_postgres.py tests/test_transaction_chaos_temporal.py`. Before the patch 23 passed and 1 failed. After the patch 24 passed with no failures or skips. The independent execution claim count was one.
+- No live dispatch, migration, staging qualification or activation. Roll back by reverting this serialization change and its regression test. Hosted review and release evidence remain separate.
+
+Follow-up on #1115 at `a09647abad0fa1ec06cf09075277e4439691b067`.
+The broader PostgreSQL race suite reproduced a second offset mismatch on
+the approval itself. Six callers observed two strings for one approval.
+The expanded test also failed on the original preview response. Return UTC
+for the action's timestamps and its audit entries. Preserve the original
+preview, hashes, stored values, limits and execution claims.
+
+On disposable PostgreSQL 16.2, run `python -m pytest -q -rs tests/test_coworker_postgres.py::test_simultaneous_action_previews_approvals_and_execution_claims tests/test_transaction_chaos_postgres.py`.
+All six passed without skips. The test compares the complete preview and
+approval responses, confirms one execution claim, and reads the simulated
+terminal failure and audit from Dhaka and UTC sessions. No real provider
+was contacted. Revert this follow-up to restore the previous presentation.
 
 ## 11 December 2026 — multilingual personal goals and recurring output
 
@@ -3951,3 +4021,20 @@ Related development evidence, separate from this branch:
 
 Review the independent drafts and recheck CI before integration. No hosted qualification,
 autonomous GitHub writer, production approval, merge, deployment or activation.
+
+## 16 December 2026 — EV-06 owner readback and recurring recovery, PR #1110
+
+Merged main 8153c4cef2530687829dcf3dc09d572ccb7c0e6e into the draft based on
+1f2480ce0a3dec3c3929f2f82a055cb238537375. Preserved both progress entries.
+The earlier Day 4 routing failure and the adapter suite passed together on
+that combined source (124 passed). The new weekly_readback test failed with
+the collector missing. The new collector uses owner history, run, task and
+no-redirect content requests plus separate-owner denials. The focused command
+python -m pytest tests/test_evolution_agent_adapters.py tests/test_evolution_weekly_readback.py -q -rs
+passed 54 tests with zero skips. Controlled 17 and 24 December Dhaka Thursdays,
+two synthetic notes, Bangla instructions, Spanish and Arabic outputs, DOCX
+direction, replay after writing, single completion notice, no external actions,
+pause and late resume. Local storage, SQLite and deterministic inference only.
+No new permissions or deployment. Roll back by reverting this draft.
+Check current draft head and Actions on #1110. Independent review, human
+fluency, natural schedules, hosted recovery and production remain pending.

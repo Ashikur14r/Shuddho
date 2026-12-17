@@ -318,16 +318,35 @@ def test_simultaneous_action_previews_approvals_and_execution_claims(repository)
     actions, identity = action_repository(repository), owner(repository)
     connection = connected(actions, identity)
     request = action_request(connection)
+
+    # PostgreSQL renders stored instants in the reader's session timezone.
+    @event.listens_for(repository.sessions.kw["bind"], "begin")
+    def use_dhaka_timezone(connection):
+        connection.exec_driver_sql("SET LOCAL TIME ZONE 'Asia/Dhaka'")
+
     with ThreadPoolExecutor(max_workers=6) as pool:
         previews = list(pool.map(lambda _: actions.prepare(identity, request, "same-action-key"), range(6)))
     assert len({p["id"] for p in previews}) == 1
     value = previews[0]
+    assert all(p == value for p in previews)
     with ThreadPoolExecutor(max_workers=6) as pool:
         approvals = list(pool.map(lambda _: actions.approve(identity, value["id"], value["preview_hash"]), range(6)))
     assert len({p["approved_at"] for p in approvals}) == 1
+    assert all(p == approvals[0] for p in approvals)
     with ThreadPoolExecutor(max_workers=6) as pool:
         claims = list(pool.map(lambda _: actions.claim_execution(value["id"]), range(6)))
     assert sum(claim is not None for claim in claims) == 1
+    actions.finish(value["id"], "failed", error_code="simulated_rejection")
+    finished = actions.get(identity, value["id"])
+    assert finished["finished_at"] and finished["audit"]
+    event.remove(repository.sessions.kw["bind"], "begin", use_dhaka_timezone)
+
+    @event.listens_for(repository.sessions.kw["bind"], "begin")
+    def use_utc_timezone(connection):
+        connection.exec_driver_sql("SET LOCAL TIME ZONE 'UTC'")
+
+    assert actions.get(identity, value["id"]) == finished
+    assert actions.claim_execution(value["id"]) is None
 
 
 def test_daily_action_approval_limit_is_atomic(repository):

@@ -3,7 +3,7 @@ from __future__ import annotations
 import hmac
 import re
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Literal
 from uuid import uuid4
 
@@ -819,7 +819,8 @@ class TransactionRepository:
             "preview_hash": row.preview_hash,
             "provider": row.provider,
             "action_kind": row.action_kind,
-            "created_at": iso(row.created_at),
+            # PostgreSQL returns timestamptz in the reader's session timezone.
+            "created_at": iso(aware(row.created_at).astimezone(timezone.utc)),
         }
 
     @classmethod
