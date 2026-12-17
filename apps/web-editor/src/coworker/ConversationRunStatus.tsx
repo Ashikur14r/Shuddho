@@ -1,12 +1,17 @@
 import { useEffect, useRef, useState } from "react";
-import { isTextArtifact, type AgentRun, type Artifact, type CoworkerClient } from "./client";
+import { isTextArtifact, WorkspaceError, type AgentRun, type Artifact, type CoworkerClient } from "./client";
+import { FetchTimeoutError } from "../lib/fetchWithTimeout";
+import { watchConversationRun } from "./conversationRunPolling";
 
 const states: Record<string, string> = {
   queued: "Queued", planning: "Planning", running: "Working", awaiting_approval: "Approval needed",
   needs_input: "Your input is needed", blocked: "Blocked", completed: "Completed", failed: "Could not finish", cancelled: "Cancelled",
   partially_completed: "Partially completed", waiting_for_user: "Your input is needed", waiting_for_approval: "Approval needed",
 };
-const stopped = new Set(["completed", "failed", "cancelled", "needs_input", "blocked"]);
+function transientRunReadError(cause: unknown): boolean {
+  return cause instanceof FetchTimeoutError || cause instanceof TypeError ||
+    (cause instanceof WorkspaceError && [408, 500, 502, 503, 504].includes(cause.status));
+}
 const resourceId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function validOutputFile(artifact: Artifact): boolean {
@@ -104,38 +109,28 @@ export default function ConversationRunStatus({ client, runId, eager = true, onA
 }) {
   const [expanded, setExpanded] = useState(false);
   const shouldLoad = eager || expanded;
-  const [snapshot, setSnapshot] = useState<{ id: string; client: CoworkerClient; run: AgentRun | null; error: string }>({ id: runId, client, run: null, error: "" });
+  const [snapshot, setSnapshot] = useState<{ id: string; client: CoworkerClient; run: AgentRun | null; error: string; retrying?: boolean }>({ id: runId, client, run: null, error: "" });
   const [revision, setRevision] = useState(0);
   useEffect(() => {
     if (!shouldLoad) return;
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | undefined;
     setSnapshot({ id: runId, client, run: null, error: "" });
-    async function load() {
-      try {
-        const run = await client.agentRun(runId, controller.signal);
-        if (controller.signal.aborted) return;
-        if (run.id !== runId) throw new Error("Agent response does not match this conversation's run.");
-        setSnapshot({ id: runId, client, run, error: "" });
-        if (!stopped.has(run.state)) timer = setTimeout(() => { void load(); }, 5000);
-      } catch (cause) {
-        if (!controller.signal.aborted) setSnapshot({ id: runId, client, run: null,
-          error: cause instanceof Error ? cause.message : "Agent progress could not be loaded." });
-      }
-    }
-    void load();
-    return () => { controller.abort(); if (timer !== undefined) clearTimeout(timer); };
+    return watchConversationRun(runId, (id, signal) => client.agentRun(id, signal),
+      run => setSnapshot({ id: runId, client, run, error: "" }),
+      (cause, retrying) => setSnapshot({ id: runId, client, run: null, retrying,
+        error: cause instanceof Error ? cause.message : "Agent progress could not be loaded." }),
+      transientRunReadError);
   }, [client, runId, revision, shouldLoad]);
   if (!shouldLoad) return <button type="button" className="cw-text-button" aria-label="Show coworker progress"
     onClick={() => setExpanded(true)}>Show coworker progress</button>;
   const run = snapshot.id === runId && snapshot.client === client ? snapshot.run : null;
   const error = snapshot.id === runId && snapshot.client === client ? snapshot.error : "";
+  const retrying = snapshot.id === runId && snapshot.client === client && snapshot.retrying;
   const state = run?.final_state ?? run?.state;
   return <section className="rukh-inline-run" aria-label="Coworker progress">
     <div className="rukh-inline-run-heading"><span className="rukh-chat-mark" aria-hidden="true">R</span><strong>Rukh AI</strong>
       {state && <span className={`cw-status cw-status-${run?.state}`} role="status">{states[state] ?? state.replace(/_/g, " ")}</span>}
     </div>
-    {error ? <><p className="cw-error" role="alert">{error}</p><button type="button" className="cw-text-button" aria-label="Retry Agent progress" onClick={() => setRevision(value => value + 1)}>Retry</button></> :
+    {error ? <><p className="cw-error" role="alert">{error}</p>{retrying && <p className="rukh-muted" role="status">Reconnecting to the same run…</p>}<button type="button" className="cw-text-button" aria-label="Retry Agent progress" onClick={() => setRevision(value => value + 1)}>Retry</button></> :
       run ? <>
         <p className="rukh-run-message" dir="auto">{run.message}</p>
         <RunOutputFiles client={client} run={run} onAskAboutFile={onAskAboutFile} askAboutDisabled={askAboutDisabled} />

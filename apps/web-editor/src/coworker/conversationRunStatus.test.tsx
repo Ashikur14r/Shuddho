@@ -3,7 +3,8 @@ import test from "node:test";
 import React from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import ConversationRunStatus from "./ConversationRunStatus";
-import type { AgentRun, Artifact, CoworkerClient, CoworkerTask } from "./client";
+import { WorkspaceError, type AgentRun, type Artifact, type CoworkerClient, type CoworkerTask } from "./client";
+import { FetchTimeoutError } from "../lib/fetchWithTimeout";
 const run = (id = "run-1", override = {}) => ({ id, state: "completed", final_state: "completed", message: "The requested draft is ready.", plan: [], tool_results: [], ...override } as unknown as AgentRun);
 async function mount(client: object, exercise: (tree: ReactTestRenderer) => Promise<void>) {
   let tree!: ReactTestRenderer;
@@ -212,3 +213,64 @@ test("01C changing the account cancels an outstanding private download", async (
     assert.equal(downloads(tree).length, 0);
   });
 });
+
+
+test("CW-07 transient run-read outage reconnects to the same private receipt without dispatch", async context => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  const reads: string[] = [];
+  const tasks: string[] = [];
+  const errors = [new WorkspaceError("Temporarily unavailable", 503), new FetchTimeoutError(20000)];
+  await mount({
+    agentRun: async (id: string) => {
+      reads.push(id);
+      if (reads.length === 1) return run(id, { state: "running", final_state: null });
+      if (reads.length <= 3) throw errors[reads.length - 2];
+      return outputRun(id);
+    },
+    task: async (id: string) => { tasks.push(id); return outputTask(); },
+  }, async tree => {
+    await act(async () => context.mock.timers.tick(5000));
+    assert.match(content(tree), /Reconnecting to the same run/);
+    assert.equal(downloads(tree).length, 0);
+    await act(async () => context.mock.timers.tick(5000));
+    assert.match(content(tree), /Reconnecting to the same run/);
+    await act(async () => context.mock.timers.tick(10000));
+    assert.match(content(tree), /The requested draft is ready/);
+    assert.doesNotMatch(content(tree), /Reconnecting to the same run/);
+    assert.equal(downloads(tree).length, 3);
+    await act(async () => context.mock.timers.tick(60000));
+    assert.deepEqual(reads, ["run-1", "run-1", "run-1", "run-1"]);
+    assert.deepEqual(tasks, [outputTaskId]);
+  });
+});
+
+test("CW-07 account change cancels a queued automatic reconnect", async context => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  let previousReads = 0;
+  const priorClient = { agentRun: async () => { previousReads++; throw new WorkspaceError("Unavailable", 503); } };
+  const nextClient = { agentRun: async () => { throw new WorkspaceError("Not found", 404); } } as unknown as CoworkerClient;
+  await mount(priorClient, async tree => {
+    assert.match(content(tree), /Reconnecting to the same run/);
+    await act(async () => tree.update(<ConversationRunStatus client={nextClient} runId="run-1" />));
+    await act(async () => context.mock.timers.tick(60000));
+    assert.equal(previousReads, 1);
+    assert.match(content(tree), /Not found/);
+    assert.doesNotMatch(content(tree), /Reconnecting to the same run/);
+    assert.equal(downloads(tree).length, 0);
+  });
+});
+
+for (const status of [401, 403, 404, 429]) {
+  test(`CW-07 HTTP ${status} requires explicit retry instead of automated access polling`, async context => {
+    context.mock.timers.enable({ apis: ["setTimeout"] });
+    let reads = 0;
+    await mount({ agentRun: async () => { reads++; throw new WorkspaceError("Read denied", status); } }, async tree => {
+      assert.match(content(tree), /Read denied/);
+      assert.doesNotMatch(content(tree), /Reconnecting to the same run/);
+      await act(async () => context.mock.timers.tick(60000));
+      assert.equal(reads, 1);
+      assert.equal(downloads(tree).length, 0);
+      assert.equal(tree.root.findAllByProps({ "aria-label": "Retry Agent progress" }).length, 1);
+    });
+  });
+}
