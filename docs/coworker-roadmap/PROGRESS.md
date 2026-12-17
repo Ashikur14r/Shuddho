@@ -1,45 +1,32 @@
-## 16 December 2026 — PR #1111 current-main merge verification
+## 16 December 2026 — EV-06 Proactive adapter for owner-scoped automation history
 
-Merge inputs: PR head `ecb3fcd0837c37d698c9bf006af10fa7b0671e38` and main
-`8153c4cef2530687829dcf3dc09d572ccb7c0e6e`. The conflict-free, uncommitted
-merge produced source tree `98b34e87eeaa87e3d6e2cfbb7429b6e79f584433` before
-this verification entry. Preserve the bounded read-only reconnect implementation,
-all existing frontend regressions, main's private-email routing fix/tests and both
-parents' complete progress history. All 1,797 PR paths and 1,795 main paths are
-retained; frontend source/test bytes match the original PR head, and imported
-backend source/test bytes match main. No CI, governance or capability changes.
+Main baseline `05f35aeb648c32e72f99550b3e4ca2c75e55a722`. The existing
+`AutomationRepository.history(owner, automation_id)` returns bounded,
+owner-scoped history rows (`occurrence_id`, `automation_revision`,
+`trigger_type`, `trigger_event_id`, `trigger_snapshot_id`, `due_at`,
+`occurrence_state`, `run_id`, `run_state`); it does not return
+`automation_id` on each row or the run's goal/source evidence. The EV-06
+Proactive adapter previously accepted only a different synthetic occurrence
+shape. Add an optional, explicitly supplied request-scope binding and validate
+the real history row shape, scheduled trigger (no event/meeting IDs), accepted
+state, matching run state, exact observed due instant and unique occurrence at
+that instant. Preserve the legacy adapter input contract. The history endpoint
+is bounded, so absence from its response is not treated as proof of global
+uniqueness. Added Spanish/Arabic history acceptance, previous-occurrence,
+scope mismatch, duplicate due, stale revision, trigger confusion, malformed
+history, run mismatch and no-send regressions.
 
-Local verification on Node 24.24.0 after `npm ci --no-audit --no-fund`:
-`npm run test --workspace @shuddho/web-editor` **412 passed, 0 failed, 0 skipped**;
-`npm run build --workspace @shuddho/web-editor` passed TypeScript, Vite and rollout
-manifest generation; `git diff --cached --check` passed. These are local source
-checks, not final published-head CI or operated recovery evidence. The merge is
-staged for review; next record the published merge head and require fresh CI and
-GitHub mergeability checks. Staging verification, production qualification and
-activation remain unchanged; no external action or deployment was performed.
-
-## 16 December 2026 — CW-07 bounded read-only progress reconnection
-
-Base `8bcc1d52909730ac9eaeacec5cfe549897e96d7b`; branch `fix/conversation-run-read-reconnect-20261216`.
-Independent UI slice; PR #1109 covers the separate multilingual completion/revision
-integration. The conversation card previously stopped polling after any read failure.
-Preserve the same run ID and owner-scoped GET API, clear stale output links on failure,
-and retry transient timeout/network/HTTP 408/500/502/503/504 failures at 5 and 10
-seconds, then expose explicit retry. Successful reads reset the consecutive-failure
-budget; terminal runs stop polling. Access denial, rate limits and wrong-run responses
-never trigger automatic retries. Navigation/client change cancels timers and fences late
-responses. No dispatch, run restart, new tool, approval, provider, migration, flag or
-deployment. Rollback: revert the bounded PR.
-
-Local Node 22 isolated tests against extracted old polling behavior: RED 3 failed,
-3 passed; GREEN 6 passed, zero skipped, strict TypeScript check of helper passed.
-Six additional React integration scenarios exercise 503/timeout recovery, account
-change and 401/403/404/429; full local checkout unavailable (GitHub DNS).
-Registered the helper suite in the existing runner. Exact-head frontend CI and
-independent review pending. This proves client-side reconnect behavior only, not
-actual PostgreSQL/Temporal worker interruption recovery, hosted multilingual quality,
-production qualification or activation. Next: exact-head frontend CI, then separately
-authorized real non-production restart evidence.
+Exact fetched-source blobs: adapter `cf4005a8043d431a605887624b5aae3de78f52d3`;
+tests `b922e28aabf11e2958c4a8084c805b7fd3379202`. Local focused tests on
+those exact source contents: 53 passed, zero failed/skipped; Python compile
+passed. This is synthetic adapter verification, not an authenticated database
+readback or a real Temporal schedule firing. Full checkout unavailable because
+GitHub DNS resolution fails in the local environment; full repository suite
+and exact-head CI pending. No hosted mutation, provider call, external send,
+deployment, merge or activation. Rollback: revert this bounded PR. Next:
+wire the trusted owner-authorized collector to pass the automation ID from the
+actual history request, then run exact-head CI and independent review.
+SOURCE_ONLY / NO-GO; staging and production qualification remain unverified.
 
 ## 15 December 2026 — EV-01/02 reviewed deliverable completion evidence
 
@@ -120,6 +107,49 @@ jobs passing, governance-audit and ci-merge-gate failing, ancestry skipped. No s
 production mutation, external sends, deployment or activation. Rollback: revert this bounded
 PR. Next: exact-head CI and signed-in persistence/recovery journey.
 
+## 16 December 2026 — PR #1111 current-main merge verification
+
+Merge inputs: PR head `ecb3fcd0837c37d698c9bf006af10fa7b0671e38` and main
+`8153c4cef2530687829dcf3dc09d572ccb7c0e6e`. The conflict-free, uncommitted
+merge produced source tree `98b34e87eeaa87e3d6e2cfbb7429b6e79f584433` before
+this verification entry. Preserve the bounded read-only reconnect implementation,
+all existing frontend regressions, main's private-email routing fix/tests and both
+parents' complete progress history. All 1,797 PR paths and 1,795 main paths are
+retained; frontend source/test bytes match the original PR head, and imported
+backend source/test bytes match main. No CI, governance or capability changes.
+
+Local verification on Node 24.24.0 after `npm ci --no-audit --no-fund`:
+`npm run test --workspace @shuddho/web-editor` **412 passed, 0 failed, 0 skipped**;
+`npm run build --workspace @shuddho/web-editor` passed TypeScript, Vite and rollout
+manifest generation; `git diff --cached --check` passed. These are local source
+checks, not final published-head CI or operated recovery evidence. The merge is
+staged for review; next record the published merge head and require fresh CI and
+GitHub mergeability checks. Staging verification, production qualification and
+activation remain unchanged; no external action or deployment was performed.
+
+## 16 December 2026 — CW-07 bounded read-only progress reconnection
+
+Base `8bcc1d52909730ac9eaeacec5cfe549897e96d7b`; branch `fix/conversation-run-read-reconnect-20261216`.
+Independent UI slice; PR #1109 covers the separate multilingual completion/revision
+integration. The conversation card previously stopped polling after any read failure.
+Preserve the same run ID and owner-scoped GET API, clear stale output links on failure,
+and retry transient timeout/network/HTTP 408/500/502/503/504 failures at 5 and 10
+seconds, then expose explicit retry. Successful reads reset the consecutive-failure
+budget; terminal runs stop polling. Access denial, rate limits and wrong-run responses
+never trigger automatic retries. Navigation/client change cancels timers and fences late
+responses. No dispatch, run restart, new tool, approval, provider, migration, flag or
+deployment. Rollback: revert the bounded PR.
+
+Local Node 22 isolated tests against extracted old polling behavior: RED 3 failed,
+3 passed; GREEN 6 passed, zero skipped, strict TypeScript check of helper passed.
+Six additional React integration scenarios exercise 503/timeout recovery, account
+change and 401/403/404/429; full local checkout unavailable (GitHub DNS).
+Registered the helper suite in the existing runner. Exact-head frontend CI and
+independent review pending. This proves client-side reconnect behavior only, not
+actual PostgreSQL/Temporal worker interruption recovery, hosted multilingual quality,
+production qualification or activation. Next: exact-head frontend CI, then separately
+authorized real non-production restart evidence.
+
 ## 13 December 2026 — CW-07 / CW-08 reply handoff and multilingual review
 
 `feat/review-chat-handoffs` on #1092 at `10861e5e46d4e53a1bdb9ed95daafadb87af4f70`.
@@ -172,6 +202,28 @@ Add a read-only handoff for a trusted host: exact candidate/base/head/patch/eval
 ## 12 December 2026 — EV-04 read-only Fly functional comparison
 
 Add a development-only comparator over trusted-host persisted stdio records, reusing the original Fly parser and receipt validator. Reject mismatched owner/project, policy, snapshots, oracle, attempts, missing evidence and regressions even when aggregate correctness increases. No publication authority. Local focused synthetic receipt tests: RED 27 missing-module failures, GREEN 27 passed, zero skips (Python 3.13.5; retrieved validator prefix). Exact-head CI and separate review pending. Real Fly execution, TypeScript profile, authenticated evidence intake and publisher integration remain incomplete. No provider calls, deployment or activation. Rollback by reverting the bounded PR.
+
+## EV-08 development resume — 16 December 2026
+
+Branch fix/evolution-durable-resume-20261216 from 8153c4cef2530687829dcf3dc09d572ccb7c0e6e.
+The v1 receipt workflow always stops at review. Keep its history replay intact.
+Development hosts can register DevelopmentResumeWorkflow with the resume activity
+and provide a current owner resolver and trusted receipt lookup. Start with
+start_development on a dedicated development queue. Reuse the same experiment
+and candidate IDs. Send refresh after recording host feedback or cancellation.
+A refresh only requests a fresh read. Publication, CI, approval and lesson
+recording stay on the existing trusted paths. No production registration.
+
+Five missing-interface failures reproduced across two runs. Local command
+SHUDDHO_TEMPORAL_TESTS=true python -m pytest -q -rs tests/test_evolution*.py
+passed 261 tests, zero skipped. This includes local Temporal process loss,
+history replay, duplicate start, worker restart across simulated publication,
+delayed review, cancellation and budget exhaustion. Existing two-candidate limit,
+two activity attempts, 32 reads, one-day idle timeout and seven-day run bound.
+SQLite and a controlled GitHub host. No production DB, real approval or release.
+Exact-head CI and review are tracked on the draft. Hosted qualification and
+activation pending. Roll back by stopping new v2 admissions and draining v2
+observers while retaining v1 and existing records.
 
 ## 12 December 2026 — resume Evolution EV-03–05 Writing UTF-16 repair
 
@@ -3965,3 +4017,20 @@ Related development evidence, separate from this branch:
 
 Review the independent drafts and recheck CI before integration. No hosted qualification,
 autonomous GitHub writer, production approval, merge, deployment or activation.
+
+## 16 December 2026 — EV-06 owner readback and recurring recovery, PR #1110
+
+Merged main 8153c4cef2530687829dcf3dc09d572ccb7c0e6e into the draft based on
+1f2480ce0a3dec3c3929f2f82a055cb238537375. Preserved both progress entries.
+The earlier Day 4 routing failure and the adapter suite passed together on
+that combined source (124 passed). The new weekly_readback test failed with
+the collector missing. The new collector uses owner history, run, task and
+no-redirect content requests plus separate-owner denials. The focused command
+python -m pytest tests/test_evolution_agent_adapters.py tests/test_evolution_weekly_readback.py -q -rs
+passed 54 tests with zero skips. Controlled 17 and 24 December Dhaka Thursdays,
+two synthetic notes, Bangla instructions, Spanish and Arabic outputs, DOCX
+direction, replay after writing, single completion notice, no external actions,
+pause and late resume. Local storage, SQLite and deterministic inference only.
+No new permissions or deployment. Roll back by reverting this draft.
+Check current draft head and Actions on #1110. Independent review, human
+fluency, natural schedules, hosted recovery and production remain pending.
