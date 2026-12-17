@@ -114,6 +114,26 @@ Existing conversation, reply and Runtime v3 gates apply. No activation or deploy
 Revert the PR to roll back. Next connect answer handoff, multilingual review and private results.
 Published head and CI are tracked on the draft. Staging and production remain unqualified.
 
+## 16 December 2026 — EV-07 reviewed worker integrity diagnosis trial
+
+Branch fix/evolution-worker-integrity-diagnosis-20261216 on 8153c4cef2530687829dcf3dc09d572ccb7c0e6e.
+Both sandbox_source_integrity_failed and sandbox_repository_result_invalid
+returned no diagnostic category. Two development case tests failed before
+implementation. Reuse the immutable classifier fixture in the Fly image,
+the existing trusted supervisor and the two-attempt inert proposer. Only
+the classifier and its regression test are eligible candidate files.
+The original source digest and unchanged evaluator remain required.
+
+SHUDDHO_TEMPORAL_TESTS=true python -m pytest -q -rs tests/test_evolution*.py
+tests/test_fly_stdio_repository.py passed 336 tests. Expanded repair,
+intake, integrity trial and Fly evaluation checks passed 66 with no skips.
+These results cover the development harness. No claim of an independently
+qualified classifier change. The local host lacks the required worker image,
+dedicated sandbox identity and AppArmor profile. The authorized operator
+must run image qualification on the pinned source and obtain an independent
+evaluation and review before a separate candidate draft. No verified lesson
+or activation. Revert this trial to roll back. Check CI on the draft.
+
 ## 12 December 2026 — EV-05 exact draft CI feedback observation
 
 Base `7ea22d9146445ea70fe3dbb3ddb7992354bb3f3d` (merged #1083). Add a one-shot default-off trusted-host read adapter over the reviewed Handoff, existing exact-PR CI selector and CI scope rules. Bind repository, base/head/test-merge SHA, run and attempt, and complete unique jobs; reread the selected run and draft before returning. Report technical failure separately from governance/review outcomes; no correction or release authority. Test-first local RED 22 failures for missing adapter; GREEN 22 passed; combined exact copied handoff regressions 60 passed, zero skips, Python 3.13.5. Four dependency blobs and existing handoff test blob matched main. Full Git checkout blocked by DNS; no full repository suite or live Evolution credential/worker qualification. Actual historical PR #1083 API readbacks confirmed attempt/job identity fields; seven jobs succeeded, governance audit skipped. Independent review and exact-head CI pending. EV-01/02 experiment persistence remains in #1084; authenticated intake, durable claim, separate publisher and bounded correction integration remain incomplete. No runtime registration, feature activation or deployment. Rollback: revert this bounded PR.
