@@ -486,3 +486,39 @@ def test_stdio_real_local_worker_posts_verified_bilingual_result_through_api(con
     assert result["result"]["repository_test"]["tests_run"] == 2
     assert [row["id"] for row in result["result"]["repository_test"]["cases"]] == ["english", "bangla"]
     assert len(observed) == 2 and sum(path.endswith("/complete") for path in calls) == 1
+
+
+def test_evolution_readback_uses_same_project_private_execution_receipts(container, signed_client):
+    """Real Fly API and reviewed patch. Only the worker observations are simulated."""
+    from scripts.evolution_agent_adapters import fly
+
+    owner, project, _, _, claim = _ready(container, signed_client)
+    client, headers = signed_client
+    original = _observation(claim, fail=True)
+    assert _complete(container, client, claim, original).status_code == 200
+    container.fly_code.planner = StdioRepairPlanner()
+    path = f"/api/v1/projects/{project}/fly/tests/"
+    proposal = client.post(path + claim["id"] + "/repair",
+                           headers={**headers(), "Idempotency-Key": "ev06-fly-repair"}).json()
+    _approve(container, owner, project, proposal)
+    applied = container.fly_code.apply(owner, project, proposal["id"], proposal["review_sha256"])
+    rerun = _admit(client, headers, project, key="ev06-fly-rerun", revision=applied["revision"],
+                   patch_proposal_id=proposal["id"])
+    assert rerun.status_code == 200
+    second = _claim(container, client).json()["executions"][0]
+    assert second["id"] == rerun.json()["execution"]["id"]
+    assert _complete(container, client, second, _observation(second)).status_code == 200
+    def read(execution):
+        url = path + execution["id"]
+        assert client.get(url, headers=headers("bob")).status_code == 404
+        row = client.get(url, headers=headers()).json()
+        assert row["id"] == execution["id"] and row["fly_project_id"] == project
+        return row
+    baseline, candidate = read(claim), read(second)
+    oracle = original["repository_test"]
+    args = dict(case_id="fly-owner", source_revision="8153c4cef2530687829dcf3dc09d572ccb7c0e6e",
+                baseline=baseline, candidate=candidate, case_ids=[c["id"] for c in CASES],
+                manifest_sha256=oracle["case_manifest_sha256"], plan_sha256=oracle["plan_sha256"])
+    result = fly(**args)
+    assert result["passed"], result["checks"]
+    assert not fly(**{**args, "candidate": {**candidate, "fly_project_id": "another-project"}})["passed"]
