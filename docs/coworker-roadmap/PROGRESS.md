@@ -1,18 +1,17 @@
-## 15 December 2026 — CW-08 private email revision routing
+## 15 December 2026 — EV-01/02 reviewed deliverable completion evidence
 
-Base `05f35aeb648c32e72f99550b3e4ca2c75e55a722`; branch `fix/route-private-email-revision-20261215`. Exact-head CI for the previous artifact-catalog PR
-(#1105, merged) exposed one real failure in the new Arabic-only revision admission scenario:
-the reviewed brief validated, but the existing server-owned route classifier returned
-unsupported because it recognized email creation, not email revision. Extend only the
-existing email.draft route with explicit edit/rewrite/translate markers when an email is
-named. Add explicit no-send phrases to the draft-only markers so a negative send instruction
-cannot be mistaken for a consequential send. Keep affirmative send phrases on the existing
-ExternalAction route. No tool, schema, provider, approval, or dispatch contract changes.
-Regression cases cover English and Bangla email-only revision plus affirmative send
-precedence. Full repository CI and exact-head route evaluation pending. No hosted mutation,
-external sends, provider spend, deployment, merge or activation. Rollback: revert this
-bounded routing change. Next: rerun Day 4 reviewed admission and full route matrix, then
-verify persisted email-only revision and worker recovery.
+Base `34daa001765c348f884496629e4c0a9bd7b3b5c3`. The reviewed multilingual
+completion guard previously trusted receipt counts without checking persisted
+owner-scoped artifact records. Require a positive integer count and exact
+agreement with the existing task artifact inventory. Preserve legacy paths.
+Isolated SQLite reproduction using the exact extracted repository method and
+minimal ORM fixtures: RED 7 failed / 2 passed; GREEN 9 passed / 0 failed / 0 skipped.
+The added repository integration regressions require full CI; local checkout
+blocked by DNS and Temporal dependencies are unavailable. No live provider,
+production operation, activation or migration. Roll back by reverting this
+bounded patch. Remaining: full multilingual customer journey including Arabic
+revision and interruption, independent send counter, and trusted evidence intake
+handoff. Exact branch checks and review are tracked on the draft PR.
 
 ## 15 December 2026 — CW-08 exact artifact revision proposal context
 
@@ -35,6 +34,47 @@ PostgreSQL/Temporal interruption and fluent-language acceptance remain unverifie
 hosted mutation, provider spend, send, deployment, merge or activation. Rollback: revert
 this bounded PR. Next: operate the reviewed email-only revision and recovery journey with
 private storage and real persistence under separately authorized non-production conditions.
+
+## 15 December 2026 — CW-08 private email revision routing regression
+
+Base `05f35aeb648c32e72f99550b3e4ca2c75e55a722`; branch
+`fix/reviewed-private-email-revision-routing-20261215`. Merged-main run
+49597104214 and PR run 49595129711 each reported one failing Day 4 reviewed
+brief case (70 passed): the Arabic-only email revision objective was rejected
+as an unregistered route at conversation admission. The reviewed source pins
+and digest were already valid. Reuse `email.draft` for explicit email
+revision/translation commands, retaining the existing send/action precedence,
+work-service enablement, source validation and independent approval boundaries.
+No new tool, external action permission, schema, deployment or feature flag.
+Preserve the original failing integration test and add focused router
+regressions for four revision forms, mixed send intent, disabled capability and
+unchanged question/deletion/document routing.
+
+Local copied router blob matched main (`9b8a1d8288007b49059d2b8c1e49909f4c551638`).
+Isolated dependency-fixture harness: RED 5 failed / 8 passed; GREEN 13 passed,
+zero skips; py_compile passed. This is a manually authored development fix,
+not a product-generated Fly patch or full DB/Temporal qualification. Full Git
+checkout blocked by DNS; exact-head CI and independent review required.
+Governance still reports missing approved GitHub App inputs separately.
+No staging or production mutation, send, activation or merge. Rollback:
+revert the bounded PR. Next: qualify the original Day 4 integration case on
+exact-head CI and retain the reviewed private output acceptance journey.
+
+## 15 December 2026 — CW-08 private email revision routing
+
+Base `05f35aeb648c32e72f99550b3e4ca2c75e55a722`; branch `fix/route-private-email-revision-20261215`. Exact-head CI for the previous artifact-catalog PR
+(#1105, merged) exposed one real failure in the new Arabic-only revision admission scenario:
+the reviewed brief validated, but the existing server-owned route classifier returned
+unsupported because it recognized email creation, not email revision. Extend only the
+existing email.draft route with explicit edit/rewrite/translate markers when an email is
+named. Add explicit no-send phrases to the draft-only markers so a negative send instruction
+cannot be mistaken for a consequential send. Keep affirmative send phrases on the existing
+ExternalAction route. No tool, schema, provider, approval, or dispatch contract changes.
+Regression cases cover English and Bangla email-only revision plus affirmative send
+precedence. Full repository CI and exact-head route evaluation pending. No hosted mutation,
+external sends, provider spend, deployment, merge or activation. Rollback: revert this
+bounded routing change. Next: rerun Day 4 reviewed admission and full route matrix, then
+verify persisted email-only revision and worker recovery.
 
 ## 15 December 2026 — CW-07 private result follow-up in Chat
 
@@ -97,6 +137,26 @@ Local Node 22.16.0/TypeScript transpileModule checks on the fetched source blobs
 [PR #1076](https://github.com/rumman52/Shuddho/pull/1076) reproduced one failing application test at `e3bf551c69035b86b311dfce5d848f00b702654a`. `TaskBrief` rejected the interaction language, source languages, timezone and per-deliverable language mapping. The reviewed brief now validates those optional fields and binds them into the approval digest. Historical briefs keep their original digest. Six focused schema tests cover the original failure, a revised language changing the digest, and invalid context.
 
 Repository verification requires CI on the follow-up commit and an independent current-head approval. Per-step language enforcement, private artifact restart recovery and Arabic preview remain to be implemented and verified. Staging and production qualification remain pending.
+
+## 16 December 2026 — CW-02 / TX-05 consistent ExternalAction replay
+
+- Base `8153c4cef2530687829dcf3dc09d572ccb7c0e6e`. A new binding returned a UTC creation time. PostgreSQL readbacks in Asia/Dhaka represented that instant with a different offset, breaking equality across six parallel retries. Reproduced on a Dhaka database and a UTC database with Dhaka readers.
+- Normalize only the execution link's serialized creation time to UTC. Keep approval terms, digests, storage, claim counts and uncertain outcome recovery unchanged. Exercise the reader's transaction-local timezone and compare each replay in the existing concurrency regression.
+- A disposable PostgreSQL 16.2 database, local Temporal and a counted provider simulator ran `SHUDDHO_TEMPORAL_TESTS=true SHUDDHO_TRANSACTION_CHAOS_POSTGRES_REQUIRED=true python -m pytest -q -rs tests/test_transaction_chaos_postgres.py tests/test_transaction_chaos_temporal.py`. Before the patch 23 passed and 1 failed. After the patch 24 passed with no failures or skips. The independent execution claim count was one.
+- No live dispatch, migration, staging qualification or activation. Roll back by reverting this serialization change and its regression test. Hosted review and release evidence remain separate.
+
+Follow-up on #1115 at `a09647abad0fa1ec06cf09075277e4439691b067`.
+The broader PostgreSQL race suite reproduced a second offset mismatch on
+the approval itself. Six callers observed two strings for one approval.
+The expanded test also failed on the original preview response. Return UTC
+for the action's timestamps and its audit entries. Preserve the original
+preview, hashes, stored values, limits and execution claims.
+
+On disposable PostgreSQL 16.2, run `python -m pytest -q -rs tests/test_coworker_postgres.py::test_simultaneous_action_previews_approvals_and_execution_claims tests/test_transaction_chaos_postgres.py`.
+All six passed without skips. The test compares the complete preview and
+approval responses, confirms one execution claim, and reads the simulated
+terminal failure and audit from Dhaka and UTC sessions. No real provider
+was contacted. Revert this follow-up to restore the previous presentation.
 
 ## 11 December 2026 — multilingual personal goals and recurring output
 
