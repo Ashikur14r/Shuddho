@@ -32,6 +32,12 @@ TARGETS = MappingProxyType({
         "tests/test_evolution_failure_unclassified.py",
         "7e2e5f5e0d6220c0e1e768ecf4d2040a756a6f8d1088f8a5244c6aaf94eb6c77",
         ("sandbox_timeout", "sandbox_resource_limit"), ("sandbox_resource_limit",)),
+    "worker_integrity_unclassified": Target(
+        "services/coworker/evolution_diagnosis.py",
+        "tests/test_evolution_worker_integrity.py",
+        "ded86dad9150a2e3767cbae7bea3d3f388e847a7b258b3ab0ed26524e9110f0a",
+        ("sandbox_source_integrity_failed", "sandbox_repository_result_invalid"),
+        ("sandbox_repository_result_invalid",)),
     "worker_limits_unclassified": Target(
         "services/coworker/evolution_diagnosis.py",
         "tests/test_evolution_worker_output_limits.py",
@@ -98,6 +104,17 @@ def _diagnosis_fix(source: str, repair: bool, case: str) -> tuple[str, str]:
     additions = "".join(f'    "{code}": "sandbox_or_worker_failure",\n'
                         for code in (codes if repair else codes[:1]))
     source = source.replace(marker, marker + additions)
+    if case == "worker_integrity_unclassified":
+        return source, '''from services.coworker.evolution_diagnosis import diagnose
+
+
+def test_worker_integrity_errors_are_not_product_failures():
+    for code in ("sandbox_source_integrity_failed", "sandbox_repository_result_invalid"):
+        assert diagnose(code) == "sandbox_or_worker_failure"
+    assert diagnose("sandbox_timeout") == "sandbox_or_worker_failure"
+    assert diagnose("provider_unavailable") == "provider_failure"
+    assert diagnose("sandbox_unreviewed_integrity_error") is None
+'''
     if case == "worker_limits_unclassified":
         return source, '''from services.coworker.evolution_diagnosis import diagnose
 
