@@ -43,6 +43,75 @@ bounded patch. Remaining: full multilingual customer journey including Arabic
 revision and interruption, independent send counter, and trusted evidence intake
 handoff. Exact branch checks and review are tracked on the draft PR.
 
+## 16 December 2026 — CW-12 / PA-10 atomic private briefing approval
+
+Branch `fix/proactive-atomic-briefing-20261216` builds on #1113 at
+`6d3f6f2e11cb6f87c8723dbce8706d5c172d6cc9`. This supersedes the two-write
+limitation in the earlier conversation review. With no remaining automation
+slots, the earlier sequence returned HTTP 429 but increased the goal count
+from one to two. The new route first failed with 405 and four editor scenarios
+failed against the old flow.
+
+One owner-authenticated POST to `/api/v1/automations/weekly-briefing` uses
+the message ID for idempotency. The existing goal, schedule, immutable
+revisions, audit and Temporal reconciliation outbox share one transaction.
+There is no new table or scheduler. Reuse the old keys for a reviewed legacy
+goal only when its full revision snapshot matches. Exact replays use the
+original binding and return the current schedule state. The server derives
+Dhaka weekday, time, four-run limit, private tools, quiet hours and finite
+expiry from the reviewed request. Calendar access needs a successful sync
+and an unexpired subscription. Transport uncertainty freezes the submission,
+including when the next retry is throttled.
+
+Focused checks cover transaction rollback, older corrected goals, conflicts,
+replay after pause, unowned sources, expired subscriptions and six concurrent
+submissions. The tests are in the existing test_automations.py and
+test_coworker_postgres.py CI selections. A disposable local PostgreSQL 16.2
+race passed with one goal, one automation and one outbox entry. All 410
+web-editor tests passed without skips and the build succeeded. The combined
+checkout passed a controlled two-language owner readback through the new
+route and an explicit local Temporal schedule trigger and pause. The PR tracks
+the exact head, CI and review status.
+
+Keep the existing feature gates. Roll back the editor before removing the
+additive endpoint. No deployment, real calendar, live send, independent Fly
+qualification, natural staging observation or production activation occurred.
+
+Follow-up on #1116 at `eb64d00dc7ade2477180b1b75c2e287b87106509`.
+Running the new concurrency test immediately before the Temporal outage
+test on one disposable database exposed a pending synthetic schedule.
+The outage dispatcher tried to reconcile it before dispatching the test
+action. The scheduling test now cancels its own schedule, simulates the
+disabled acknowledgement and replays the original approval to verify
+that cancellation persists and reconciliation stays settled.
+
+With the disposable PostgreSQL and Temporal test settings enabled, run
+`python -m pytest -q -rs tests/test_coworker_postgres.py::test_weekly_briefing_parallel_retries_commit_one_goal_and_schedule tests/test_transaction_chaos_temporal.py::test_temporal_server_outage_preserves_approved_outbox_until_recovery`.
+Before the change one passed and one timed out. Both passed afterward
+without skips. The outage test, its time limits and production dispatcher
+are unchanged. This follow-up affects test data only.
+
+## 16 December 2026 — review Dhaka project briefings from conversations
+
+PR #1113, fix/proactive-briefing-review-20261216. Base 8153c4cef2530687829dcf3dc09d572ccb7c0e6e.
+Source head 98bded37a61307e49754bdce5995e41cc23011db. Project chat offers
+a weekly review for limited Bangla and English requests. Owners select one
+to five project documents and optionally an authorized calendar. Review covers
+Dhaka time, language, private output, four runs, quiet hours and expiration.
+The same message retains its two request keys on retry. If scheduling fails
+after goal creation, the goal can remain unscheduled. Other time zones use
+Automations. An approved language change applies at the next eligible firing.
+Owners can inspect private runs through history and pause or cancel.
+
+New tests reproduced the absent component and a save without edit approval.
+npm run test --workspace @shuddho/web-editor passed 404 tests, zero skipped.
+npm run build --workspace @shuddho/web-editor passed. Local base checks
+covered 531 scheduling and adapter cases, 62 transaction safety cases and six
+notification cases without skips. See #1110 for controlled owner readback.
+Current CI and review are tracked on the draft. No live model, natural
+schedule, fluency approval, production qualification or activation. Revert
+the UI draft to roll back. Existing schedules retain their original controls.
+
 ## 15 December 2026 — CW-08 exact artifact revision proposal context
 
 Base `da7e9af3dfee581599a04a8b9dbdaa7cefe31bce`; branch `fix/reviewed-artifact-revision-source-catalog-20261215`. The Work proposal
