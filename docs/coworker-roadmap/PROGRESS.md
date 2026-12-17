@@ -134,6 +134,26 @@ hosted mutation, provider spend, send, deployment, merge or activation. Rollback
 this bounded PR. Next: operate the reviewed email-only revision and recovery journey with
 private storage and real persistence under separately authorized non-production conditions.
 
+## 15 December 2026 — CW-08 / EV-01/02 private email revision route
+
+Base `05f35aeb648c32e72f99550b3e4ca2c75e55a722`; branch `fix/private-email-revision-route-20261215`. Main CI 49597104214 failed the existing
+Day 4 test `test_revision_proposal_names_only_current_selected_artifacts_and_binds_arabic_email`
+(1 failed, 70 passed). The approved revision objective lacked a draft marker
+and was rejected by deterministic admission. Recognize explicit revise,
+rewrite and translate intent with an email marker in private tool selection
+only, after consequential routing; do not modify send/connector approval,
+feature flags, source binding, or legacy draft behavior. Extend router
+regressions, including disabled work service, explicit send, questions and
+unsupported connectors. Isolated Python harness of the email matching and
+send precedence expressions: RED 4 failed / 6 passed; GREEN 10 passed /
+0 failed / 0 skipped; harness compilation passed. Full repository suite not
+executed locally (GitHub DNS unavailable; Temporal dependency absent).
+Exact-head CI and independent review pending; this is not hosted Arabic
+generation/recovery evidence. Main governance-audit and merge gate are
+separate failed checks. No staging mutation, external send, paid inference,
+deployment, merge or activation. Rollback: revert this bounded change.
+Next: verify exact-head Day 4, then the complete multilingual recovery journey.
+
 ## 15 December 2026 — CW-08 private email revision routing regression
 
 Base `05f35aeb648c32e72f99550b3e4ca2c75e55a722`; branch
@@ -228,6 +248,28 @@ Add a read-only handoff for a trusted host: exact candidate/base/head/patch/eval
 ## 12 December 2026 — EV-04 read-only Fly functional comparison
 
 Add a development-only comparator over trusted-host persisted stdio records, reusing the original Fly parser and receipt validator. Reject mismatched owner/project, policy, snapshots, oracle, attempts, missing evidence and regressions even when aggregate correctness increases. No publication authority. Local focused synthetic receipt tests: RED 27 missing-module failures, GREEN 27 passed, zero skips (Python 3.13.5; retrieved validator prefix). Exact-head CI and separate review pending. Real Fly execution, TypeScript profile, authenticated evidence intake and publisher integration remain incomplete. No provider calls, deployment or activation. Rollback by reverting the bounded PR.
+
+## EV-08 development resume — 16 December 2026
+
+Branch fix/evolution-durable-resume-20261216 from 8153c4cef2530687829dcf3dc09d572ccb7c0e6e.
+The v1 receipt workflow always stops at review. Keep its history replay intact.
+Development hosts can register DevelopmentResumeWorkflow with the resume activity
+and provide a current owner resolver and trusted receipt lookup. Start with
+start_development on a dedicated development queue. Reuse the same experiment
+and candidate IDs. Send refresh after recording host feedback or cancellation.
+A refresh only requests a fresh read. Publication, CI, approval and lesson
+recording stay on the existing trusted paths. No production registration.
+
+Five missing-interface failures reproduced across two runs. Local command
+SHUDDHO_TEMPORAL_TESTS=true python -m pytest -q -rs tests/test_evolution*.py
+passed 261 tests, zero skipped. This includes local Temporal process loss,
+history replay, duplicate start, worker restart across simulated publication,
+delayed review, cancellation and budget exhaustion. Existing two-candidate limit,
+two activity attempts, 32 reads, one-day idle timeout and seven-day run bound.
+SQLite and a controlled GitHub host. No production DB, real approval or release.
+Exact-head CI and review are tracked on the draft. Hosted qualification and
+activation pending. Roll back by stopping new v2 admissions and draining v2
+observers while retaining v1 and existing records.
 
 ## 12 December 2026 — resume Evolution EV-03–05 Writing UTF-16 repair
 
