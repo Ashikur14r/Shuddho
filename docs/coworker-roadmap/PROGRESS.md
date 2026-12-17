@@ -160,6 +160,28 @@ Add a read-only handoff for a trusted host: exact candidate/base/head/patch/eval
 
 Add a development-only comparator over trusted-host persisted stdio records, reusing the original Fly parser and receipt validator. Reject mismatched owner/project, policy, snapshots, oracle, attempts, missing evidence and regressions even when aggregate correctness increases. No publication authority. Local focused synthetic receipt tests: RED 27 missing-module failures, GREEN 27 passed, zero skips (Python 3.13.5; retrieved validator prefix). Exact-head CI and separate review pending. Real Fly execution, TypeScript profile, authenticated evidence intake and publisher integration remain incomplete. No provider calls, deployment or activation. Rollback by reverting the bounded PR.
 
+## EV-08 development resume — 16 December 2026
+
+Branch fix/evolution-durable-resume-20261216 from 8153c4cef2530687829dcf3dc09d572ccb7c0e6e.
+The v1 receipt workflow always stops at review. Keep its history replay intact.
+Development hosts can register DevelopmentResumeWorkflow with the resume activity
+and provide a current owner resolver and trusted receipt lookup. Start with
+start_development on a dedicated development queue. Reuse the same experiment
+and candidate IDs. Send refresh after recording host feedback or cancellation.
+A refresh only requests a fresh read. Publication, CI, approval and lesson
+recording stay on the existing trusted paths. No production registration.
+
+Five missing-interface failures reproduced across two runs. Local command
+SHUDDHO_TEMPORAL_TESTS=true python -m pytest -q -rs tests/test_evolution*.py
+passed 261 tests, zero skipped. This includes local Temporal process loss,
+history replay, duplicate start, worker restart across simulated publication,
+delayed review, cancellation and budget exhaustion. Existing two-candidate limit,
+two activity attempts, 32 reads, one-day idle timeout and seven-day run bound.
+SQLite and a controlled GitHub host. No production DB, real approval or release.
+Exact-head CI and review are tracked on the draft. Hosted qualification and
+activation pending. Roll back by stopping new v2 admissions and draining v2
+observers while retaining v1 and existing records.
+
 ## 12 December 2026 — resume Evolution EV-03–05 Writing UTF-16 repair
 
 Reused the existing regression commit `50c974fba0d9d9086713dd035acc0084c181c958` and refreshed main to `3f15f8f79169d49b70d4b2369b58015ee12c5c08`. The gateway adapter preferred Unicode code-point offsets although the editor uses UTF-16. Prefer a complete explicit UTF-16 pair, retain legacy fallback and existing reversed-span rejection. Preserve the original mixed Bangla/English regression and add paired-offset and repeated-normalization checks. No worker, evaluator, approval, governance or provider policy changes.
