@@ -220,3 +220,83 @@ def test_writing_rejects_inconsistent_canonical_api_spans(defect):
     else:
         suggestion["originalText"] = "receive"
     assert not adapters.writing(**CASE, **args)["passed"]
+
+
+
+def proactive_history_inputs():
+    args = proactive_inputs()
+    args["history_automation_id"] = args["automation"]["id"]
+    args["occurrences"] = [{
+        "occurrence_id": "o1", "automation_revision": 2, "due_at": args["due_at"],
+        "occurrence_state": "accepted", "trigger_type": "schedule",
+        "trigger_event_id": None, "trigger_snapshot_id": None, "reason": None,
+        "run_id": "r1", "run_state": "completed", "run_message": "Private result",
+        "run_updated_at": args["due_at"],
+    }]
+    return args
+
+
+@pytest.mark.parametrize("language", ["es", "ar"])
+def test_proactive_accepts_owner_scoped_automation_history(language):
+    args = proactive_history_inputs()
+    args["automation"]["output_language"] = args["runs"][0]["output_language"] = language
+    prior = dict(args["occurrences"][0], occurrence_id="o0", run_id="r0",
+                 due_at="2026-12-10T03:00:00+00:00")
+    args["occurrences"].append(prior)
+    report = adapters.proactive(**CASE, **args)
+    assert report["passed"] and report["checks"]["goal_binding"]
+    assert report["evidence_level"] == "development_readback_only"
+    assert not report["quality_qualified"] and not report["production_qualified"]
+    assert "Private result" not in json.dumps(report)
+
+
+@pytest.mark.parametrize("defect", [
+    "wrong_scope", "unbound_scope", "duplicate_due", "wrong_due", "wrong_revision",
+    "event", "meeting", "hidden_event", "missing_trigger", "blank_occurrence",
+    "wrong_run", "wrong_run_state", "unaccepted", "malformed_prior", "paused", "send",
+])
+def test_proactive_rejects_invalid_automation_history(defect):
+    args = proactive_history_inputs()
+    row = args["occurrences"][0]
+    if defect == "wrong_scope":
+        args["history_automation_id"] = "other-automation"
+    elif defect == "unbound_scope":
+        args.pop("history_automation_id")
+    elif defect == "duplicate_due":
+        args["occurrences"].append(dict(row, occurrence_id="o2", automation_revision=1))
+    elif defect == "wrong_due":
+        row["due_at"] = "2026-12-17T04:00:00+00:00"
+    elif defect == "wrong_revision":
+        row["automation_revision"] = 1
+    elif defect == "event":
+        row.update(trigger_type="event", trigger_event_id="event-1")
+    elif defect == "meeting":
+        row.update(trigger_type="meeting", trigger_snapshot_id="snapshot-1")
+    elif defect == "hidden_event":
+        row["trigger_event_id"] = "event-1"
+    elif defect == "missing_trigger":
+        row.pop("trigger_snapshot_id")
+    elif defect == "blank_occurrence":
+        row["occurrence_id"] = " "
+    elif defect == "wrong_run":
+        row["run_id"] = "r2"
+    elif defect == "wrong_run_state":
+        row["run_state"] = "running"
+    elif defect == "unaccepted":
+        row["occurrence_state"] = "skipped"
+    elif defect == "malformed_prior":
+        args["occurrences"].append(dict(row, due_at="not-a-date"))
+    elif defect == "paused":
+        args["automation"]["state"] = "paused"
+    else:
+        args["sends"] = 1
+    assert not adapters.proactive(**CASE, **args)["passed"]
+
+
+def test_proactive_history_digest_binds_observed_request_scope():
+    args = proactive_history_inputs()
+    first = adapters.proactive(**CASE, **args)
+    args["history_automation_id"] = "other-automation"
+    second = adapters.proactive(**CASE, **args)
+    assert first["passed"] and not second["passed"]
+    assert first["fixture_sha256"] != second["fixture_sha256"]
