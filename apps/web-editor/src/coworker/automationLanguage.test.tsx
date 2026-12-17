@@ -233,3 +233,36 @@ test("custom language tags bind exact briefing review and retry identity", async
     assert.notEqual(data.requests[2].key, data.requests[1].key);
   }, { lostResponse: true });
 });
+
+test("reviewing an existing briefing binds language, time, and the current goal revision", async () => {
+  const { client } = fixture();
+  const goal = (await client.goals()).goals[0];
+  const changes: unknown[][] = [];
+  const editor = {
+    ...client,
+    automations: async () => ({ enabled: true, automations: [{
+      id: "weekly", state: "active", goal_id: goal.id, goal_revision: 1, revision: 5,
+      run_profile: "briefing", timezone: goal.timezone, output_language: "es",
+      schedule: { kind: "weekly", weekdays: ["thu"], hour: 9, minute: 0 },
+      connector_read_grant_ids: [], expires_at: "2027-01-01T00:00:00Z",
+    }] }),
+    updateAutomation: async (...args: unknown[]) => { changes.push(args); },
+  };
+  let tree!: ReactTestRenderer;
+  await act(async () => { tree = create(<AutomationWorkspace client={editor as unknown as CoworkerClient} />); });
+  try {
+    const button = (name: string) => tree.root.findAllByType("button").find(x => x.children[0] === name)!;
+    await act(async () => button("Edit").props.onClick());
+    assert.equal(button("Save edit").props.disabled, true);
+    const review = () => tree.root.findByProps({ "aria-label": "Review briefing changes" });
+    await act(async () => review().props.onChange({ target: { checked: true } }));
+    await act(async () => tree.root.findAllByType("select").find(x => x.props.value === "es")!.props.onChange({ target: { value: "ar" } }));
+    assert.equal(button("Save edit").props.disabled, true);
+    await act(async () => button("Save edit").props.onClick());
+    assert.equal(changes.length, 0);
+    await act(async () => review().props.onChange({ target: { checked: true } }));
+    await act(async () => button("Save edit").props.onClick());
+    assert.deepEqual(changes, [["weekly", 5, { goal_revision: 2, output_language: "ar",
+      schedule: { kind: "weekly", weekdays: ["thu"], hour: 9, minute: 0 } }]]);
+  } finally { await act(async () => tree.unmount()); }
+});

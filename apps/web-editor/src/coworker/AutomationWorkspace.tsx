@@ -27,7 +27,7 @@ function applicationServerKey(value: string): ArrayBuffer {
   return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
 }
 
-export default function AutomationWorkspace({ client }: { client: CoworkerClient }) {
+export default function AutomationWorkspace({ client, openAgent }: { client: CoworkerClient; openAgent?: (id: string) => void }) {
   const [enabled, setEnabled] = useState<boolean | null>(null);
   const [goals, setGoals] = useState<PersonalGoal[]>([]);
   const [automations, setAutomations] = useState<PersonalAutomation[]>([]);
@@ -72,6 +72,15 @@ export default function AutomationWorkspace({ client }: { client: CoworkerClient
   const [historyOpen, setHistoryOpen] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editTime, setEditTime] = useState("08:00");
+  const [editLanguage, setEditLanguage] = useState("en");
+  const [editCustom, setEditCustom] = useState("");
+  const [editApproval, setEditApproval] = useState("");
+  const editOutput = editLanguage === "custom" ? editCustom : editLanguage;
+  const editing = automations.find(item => item.id === editingId);
+  const editGoal = goals.find(goal => goal.id === editing?.goal_id);
+  const editSnapshot = JSON.stringify([editing, editGoal?.revision, editTime, editOutput]);
+  const reviewedEdit = Boolean(editGoal && editTime && editApproval === editSnapshot
+    && (editLanguage !== "custom" || validCustomLanguageTag(editCustom)));
   const [editPreparationMinutes, setEditPreparationMinutes] = useState(30);
   const createKey = useRef("");
   const [acceptedBriefingSchedule, setAcceptedBriefingSchedule] = useState<string | null>(null);
@@ -258,6 +267,10 @@ export default function AutomationWorkspace({ client }: { client: CoworkerClient
     } else if (schedule.kind === "meeting") {
       setEditPreparationMinutes(schedule.preparation_minutes);
     }
+    const named = outputLanguages.some(([tag]) => tag === item.output_language);
+    setEditLanguage(named ? item.output_language : "custom");
+    setEditCustom(named ? "" : item.output_language);
+    setEditApproval("");
     setEditingId(item.id);
     setError(""); setNotice("");
   }
@@ -265,6 +278,7 @@ export default function AutomationWorkspace({ client }: { client: CoworkerClient
   async function saveEdit(item: PersonalAutomation) {
     if (busy) return;
     const schedule = item.schedule;
+    if (item.run_profile === "briefing" && (!reviewedEdit || editing?.id !== item.id)) return;
     let nextSchedule = schedule;
     if (schedule.kind === "daily" || schedule.kind === "weekly") {
       const [hour, minute] = editTime.split(":").map(Number);
@@ -283,7 +297,10 @@ export default function AutomationWorkspace({ client }: { client: CoworkerClient
     }
     setBusy("edit-" + item.id); setError(""); setNotice("");
     try {
-      await client.updateAutomation(item.id, item.revision, { schedule: nextSchedule });
+      await client.updateAutomation(item.id, item.revision, {
+        schedule: nextSchedule,
+        ...(item.run_profile === "briefing" ? { goal_revision: editGoal!.revision, output_language: editOutput } : {}),
+      });
       setEditingId(null);
       await reload();
       setNotice("Automation settings updated and queued for reconciliation.");
@@ -561,13 +578,31 @@ export default function AutomationWorkspace({ client }: { client: CoworkerClient
             {item.schedule.kind === "meeting" && <label>Prepare before meeting<select value={editPreparationMinutes} onChange={event => setEditPreparationMinutes(Number(event.target.value))}>
               <option value={15}>15 minutes</option><option value={30}>30 minutes</option><option value={60}>1 hour</option><option value={120}>2 hours</option><option value={1440}>1 day</option>
             </select></label>}
-            <button className="cw-primary" type="button" disabled={Boolean(busy)} onClick={() => saveEdit(item)}>Save edit</button>
+            {item.run_profile === "briefing" && <fieldset>
+              <legend>Review the updated private briefing</legend>
+              <OutputLanguagePicker choice={editLanguage} customTag={editCustom} disabled={Boolean(busy)}
+                onChoice={tag => { setEditLanguage(tag); setEditApproval(""); }}
+                onCustomTag={tag => { setEditCustom(tag); setEditApproval(""); }} />
+              {editGoal ? <>
+                <p dir="auto">{editGoal.objective}</p>
+                <p>Goal revision {item.goal_revision} → {editGoal.revision} · {item.output_language} → {editOutput}
+                  {" · "}{item.schedule.kind === "weekly" ? item.schedule.weekdays.join(", ") : "Daily"} {editTime} ({item.timezone})</p>
+                <p>Project {editGoal.project_id} · {editGoal.authorized_resources.map(r => r.reference).join(", ")}
+                  {" · "}Read grants {item.connector_read_grant_ids.join(", ") || "none"} · Up to {editGoal.budget.max_runs} runs</p>
+                <label><input type="checkbox" aria-label="Review briefing changes" checked={reviewedEdit}
+                  onChange={e => setEditApproval(e.target.checked ? editSnapshot : "")} />
+                  I approve this goal version, read scope, time and output language for future private briefings.</label>
+              </> : <p>Review the active goal before changing its briefing.</p>}
+            </fieldset>}
+            <button className="cw-primary" type="button" disabled={Boolean(busy) || (item.run_profile === "briefing" && !reviewedEdit)} onClick={() => saveEdit(item)}>Save edit</button>
             <button className="cw-text-button" type="button" disabled={Boolean(busy)} onClick={() => setEditingId(null)}>Cancel edit</button>
           </div>}
           {historyOpen === item.id && <div className="cw-agent-run"><strong>Recent execution evidence</strong>
             {(automationHistory[item.id] ?? []).length === 0 ? <p className="cw-fineprint">No occurrence has been admitted yet.</p> :
               <ul>{(automationHistory[item.id] ?? []).map(entry => <li key={entry.occurrence_id}>
                 <small>{new Date(entry.due_at).toLocaleString()} · {entry.trigger_type} · {entry.occurrence_state}{entry.run_state ? ` · run ${entry.run_state}` : ""}</small>
+                {entry.run_id && openAgent && <button className="cw-text-button" type="button"
+                  onClick={() => openAgent(entry.run_id!)}>Open private run</button>}
                 <p>{entry.reason ? `Why: ${entry.reason}` : entry.run_message || "Accepted by the reviewed automation trigger."}</p>
               </li>)}</ul>}
           </div>}

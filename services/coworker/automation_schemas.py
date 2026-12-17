@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import re
 from datetime import datetime, timezone
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from .goal_schemas import _safe_text
 from .notification_schemas import NotificationPreferences
 
 
@@ -127,6 +128,31 @@ class QuietHours(AutomationModel):
         return self
 
 
+OutputLanguage = Annotated[str, Field(pattern=r"^(auto|[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*)$", max_length=35)]
+
+
+class WeeklyBriefingCreate(AutomationModel):
+    """A reviewed Dhaka briefing. The server owns the budget, tool scope and recurrence."""
+
+    objective: str = Field(min_length=3, max_length=4000)
+    project_id: UUID
+    document_ids: list[UUID] = Field(min_length=1, max_length=5)
+    calendar_grant_id: UUID | None = None
+    first_due_at: datetime
+    output_language: OutputLanguage
+
+    @model_validator(mode="after")
+    def validate_review(self):
+        _safe_text(self.objective)
+        if len(set(self.document_ids)) != len(self.document_ids):
+            raise ValueError("Select each document only once")
+        due = self.first_due_at
+        if due.tzinfo is None or due.second or due.microsecond or not 1970 <= due.year <= 2199:
+            raise ValueError("Review a whole-minute timestamp with a timezone offset")
+        self.first_due_at = due.astimezone(timezone.utc)
+        return self
+
+
 class AutomationCreate(AutomationModel):
     goal_id: UUID
     goal_revision: int = Field(ge=1)
@@ -135,7 +161,7 @@ class AutomationCreate(AutomationModel):
     run_profile: Literal["goal", "reminder", "briefing", "meeting", "email", "deadline", "proactive"] = "goal"
     connector_read_grant_ids: list[UUID] = Field(default_factory=list, max_length=4)
     tool_allowlist: list[AutomationSafeTool] = Field(default_factory=list, max_length=4)
-    output_language: str = Field(default="en", pattern=r"^(auto|[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*)$", max_length=35)
+    output_language: OutputLanguage = "en"
     overlap_policy: Literal["skip", "buffer_one"] = "skip"
     catchup_window_seconds: int = Field(default=3600, ge=60, le=86400)
     quiet_hours: QuietHours | None = None
