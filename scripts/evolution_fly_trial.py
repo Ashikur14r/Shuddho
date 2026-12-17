@@ -60,6 +60,15 @@ SUITES["worker_limits_unclassified"] = Suite(
 )
 
 
+SUITES["worker_integrity_unclassified"] = Suite(
+    SUITES["failure_unclassified"].driver,
+    [_case(code, code, "sandbox_or_worker_failure")
+     for code in ("sandbox_source_integrity_failed", "sandbox_repository_result_invalid", "sandbox_timeout")]
+    + [_case("provider", "provider_unavailable", "provider_failure"),
+       _case("unknown", "sandbox_unreviewed_integrity_error", None)],
+)
+
+
 def _plan(suite, source):
     # Reconstruct the exact original manifest, independently of returned counts.
     manifest = {"version": 1, "profile": stdio.PROFILE, "entrypoint": "main.py", "cases": suite.cases}
