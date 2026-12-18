@@ -265,6 +265,32 @@ Fixed an unused mobile grid row after the 40px timeline failed a new readability
 Chromium viewports passed. Exact head and checks on the draft. No staging, promotion or activation.
 Revert this PR for rollback. Next verify private artifact follow-ups and worker interruption.
 
+## 16 December 2026 — EV-01/02 reviewed multilingual integration
+
+Base `05f35aeb648c32e72f99550b3e4ca2c75e55a722`. Integrate the exact implementation and test blobs from #1102
+(`7d84803b30355726eb3a1c7126ef022e7aa688d5`) and #1106 (`5c8d26085fef26f05ac1d6b7c9b1af03bd227eca`), preserving both commit histories and
+all prior progress entries. #1102 run 49611689260 failed Day 4 reviewed admission
+(1 failed, 70 passed) on the same pre-existing Arabic email revision route fixed
+by #1106; #1106 run 49607528512 passed all required PR jobs, including Day 4
+(71 passed), with governance skipped by the existing PR policy. The two
+implementation pairs do not overlap. #1107/#1108 are alternative routing
+patches, not additional dependencies; leave their branches and tests intact
+for review rather than stack competing classifiers.
+
+The existing explicit Day 4 test list did not name either the reviewed runtime
+artifact evidence module or the core router module. Add both modules to the
+existing pytest invocation and require their collection using the unchanged
+mandatory JUnit checker. Preserve all previously required tests and gates.
+Structural configuration assertion: failed before addition, passed after;
+reverse the additive changes and the original workflow is restored exactly.
+No new application implementation beyond the integrated source blobs. Full
+local checkout blocked by DNS and Temporal extra absent; combined exact-head
+CI and independent review remain required. No claims of hosted output quality,
+recovery, external send, production qualification or activation. No changes to
+credentials, approval authority or deployment settings. Rollback: revert the
+integration PR. Next: verify both newly mandatory modules and Day 4 on the
+combined head, then obtain review before selecting a single merge path.
+
 ## 13 December 2026 — CW-07 unified Chat and Work composer
 
 Branch `feat/unified-chat-work` from `7ea22d9146445ea70fe3dbb3ddb7992354bb3f3d`.
