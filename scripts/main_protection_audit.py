@@ -14,7 +14,8 @@ from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
-CHECKS = frozenset({"test-and-build", "coworker", "ci-merge-gate"})
+MAIN_CI_CHECKS = frozenset({"test-and-build"})
+CHECKS = MAIN_CI_CHECKS | {"coworker", "ci-merge-gate"}
 
 
 class GovernanceAuditError(ValueError):
@@ -93,7 +94,7 @@ def _review_settings_valid(parameters: dict, dismiss_key: str = "dismiss_stale_r
     return last_push is True and dismiss_stale is True
 
 
-def _has_required_rules(rule: dict) -> bool:
+def _has_required_rules(rule: dict, *, main_ci: bool = False) -> bool:
     rules = rule.get("rules")
     if not isinstance(rules, list):
         return False
@@ -159,13 +160,15 @@ def _has_required_rules(rule: dict) -> bool:
             ):
                 return False
             observed.add(context)
-        return CHECKS.issubset(observed)
+        minimum = MAIN_CI_CHECKS if main_ci is True else CHECKS
+        return minimum.issubset(observed)
 
     return any(valid_reviews(p) for p in reviews) and any(valid_checks(p) for p in checks)
 
 
 def audit_governance(
-    branch: dict, rulesets: list[dict], *, repository: str = "rumman52/Shuddho"
+    branch: dict, rulesets: list[dict], *, repository: str = "rumman52/Shuddho",
+    main_ci: bool = False,
 ) -> int:
     """Return matching active ruleset ID; no implication of tested enforcement."""
     if not isinstance(branch, dict) or branch.get("name") != "main" or branch.get("protected") is not True:
@@ -177,7 +180,7 @@ def audit_governance(
             not _repository_owned_ruleset(item, repository)
             or not _active_main_ruleset(item)
             or not _exact_main_scope(item)
-            or not _has_required_rules(item)
+            or not _has_required_rules(item, main_ci=main_ci)
         ):
             continue
         ruleset_id = item.get("id")
@@ -189,7 +192,7 @@ def audit_governance(
     if any(
         _repository_owned_ruleset(item, repository)
         and _exact_main_scope(item)
-        and _has_required_rules(item)
+        and _has_required_rules(item, main_ci=main_ci)
         and isinstance(item, dict)
         and item.get("bypass_actors") is None
         for item in rulesets
@@ -198,7 +201,8 @@ def audit_governance(
             "active main ruleset has redacted bypass_actors; the audit credential "
             "needs ruleset write access to establish that no bypass is configured"
         )
-    raise GovernanceAuditError("no enforceable main ruleset matching the V-01 minimum policy")
+    policy = "main CI" if main_ci is True else "V-01"
+    raise GovernanceAuditError(f"no enforceable main ruleset matching the {policy} minimum policy")
 
 
 class _NoCredentialRedirect(HTTPRedirectHandler):
@@ -228,7 +232,9 @@ def _get_json(url: str, token: str):
         raise GovernanceAuditError(f"GitHub governance data unavailable (status={code})") from exc
 
 
-def inspect_repository(repository: str, token: str, *, ruleset_token: str | None = None) -> int:
+def inspect_repository(
+    repository: str, token: str, *, ruleset_token: str | None = None, main_ci: bool = False,
+) -> int:
     if (
         not isinstance(repository, str)
         or re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository) is None
@@ -259,27 +265,42 @@ def inspect_repository(repository: str, token: str, *, ruleset_token: str | None
         if type(rid) is not int or rid < 1:
             raise GovernanceAuditError("invalid active ruleset identifier")
         details.append(_get_json(root + f"/rulesets/{rid}", audit_token))
-    return audit_governance(branch, details, repository=repository)
+    return audit_governance(branch, details, repository=repository, main_ci=main_ci)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repository", default=os.environ.get("GITHUB_REPOSITORY", ""))
+    parser.add_argument("--policy", choices=("release", "main-ci"), default="release")
     args = parser.parse_args()
+    main_ci = args.policy == "main-ci"
+    ruleset_token = os.environ.get("GITHUB_RULESET_AUDIT_TOKEN")
     try:
+        # An opt-in from PA-10, a fork or a different workflow must fail closed.
+        if main_ci and not (
+            args.repository == os.getenv("GITHUB_REPOSITORY") == "rumman52/Shuddho"
+            and os.getenv("GITHUB_EVENT_NAME") == "push"
+            and os.getenv("GITHUB_REF") == "refs/heads/main"
+            and os.getenv("GITHUB_WORKFLOW_REF") == f"{args.repository}/.github/workflows/ci.yml@refs/heads/main"
+            and ruleset_token and ruleset_token.strip()
+        ):
+            raise GovernanceAuditError("main-ci requires the protected Shuddho CI push and audit credential")
         matching_rule = inspect_repository(
             args.repository,
             os.environ.get("GITHUB_TOKEN", ""),
-            ruleset_token=os.environ.get("GITHUB_RULESET_AUDIT_TOKEN"),
+            ruleset_token=ruleset_token,
+            main_ci=main_ci,
         )
     except GovernanceAuditError as exc:
-        print(json.dumps({"status": "failed", "reason": str(exc)}))
-        parser.exit(1, "V-01 governance configuration audit failed; main is not release-qualified.\n")
+        print(json.dumps({"status": "failed", "policy": args.policy, "reason": str(exc)}))
+        parser.exit(1, f"{args.policy} governance configuration audit failed.\n")
     print(json.dumps({
-        "status": "configuration_candidate",
+        "status": "main_ci_verified" if main_ci else "configuration_candidate",
+        "policy": args.policy,
         "ruleset_id": matching_rule,
         "qualified": False,
-        "required_next": "Owner-admin negative-control and positive-control native merge tests",
+        "required_next": ("Full V-01 audit before release qualification" if main_ci else
+                          "Owner-admin negative-control and positive-control native merge tests"),
     }))
 
 

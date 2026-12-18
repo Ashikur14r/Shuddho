@@ -1174,5 +1174,6 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/audit-main-ruleset
         with:
+          policy: main-ci
           client-id: ${{ vars.V01_RULESET_APP_CLIENT_ID }}
           private-key: ${{ secrets.V01_RULESET_APP_PRIVATE_KEY }}

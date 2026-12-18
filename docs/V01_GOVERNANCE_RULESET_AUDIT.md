@@ -12,6 +12,24 @@ must **fail closed** in that case; never interpret a missing
 
 Official documentation: https://docs.github.com/en/rest/repos/rules#get-a-repository-ruleset
 
+## Main CI and release qualification
+
+The protected `main` push in `ci.yml` selects `main-ci`. Its native status
+check minimum is the strict, GitHub Actions-owned `test-and-build` check.
+`coworker` and `ci-merge-gate` still report CI results. The repository
+does not require either as a condition for merging under this policy.
+The audit still requires a protected main branch, an active repository
+ruleset with the exact main selector, an explicitly empty bypass list,
+pull requests, resolved review conversations and protection against
+deletion and force pushes. Missing credentials and failed audits fail CI.
+
+All other callers default to `release`. PA-10 and the V-01 release tools
+still require all three status checks in the native ruleset. The stricter
+`infra/github/main-ruleset.json` is the release target. The drift report
+will flag the two additional checks while the current merge policy is in
+effect. A green main push always reports `qualified=false`. It grants no
+staging or production authority.
+
 ## Operator-controlled credential prerequisite
 
 1. Install the dedicated GitHub App and configure the two GitHub Actions
@@ -56,17 +74,14 @@ Official documentation: https://docs.github.com/en/rest/repos/rules#get-a-reposi
 
   Do not pass `--apply` for WP01. Review the fingerprint and drift against
   `infra/github/main-ruleset.json`.
-- After the CI workflow change reaches `main`, edit the existing
-  **Shuddho main review and CI** ruleset. Keep **Require a pull request before
-  merging** enabled. Set required approvals to **0** and turn off stale-review
-  dismissal and approval of the most recent reviewable push. Keep conversation
-  resolution, strict first-party `test-and-build`, `coworker`, and
-  `ci-merge-gate` checks, deletion and force-push restrictions, and the empty
-  bypass list. The push audit accepts the previous review policy during this
-  transition. Use the offline drift report to confirm the intended settings.
+- Keep the current **Shuddho main review and CI** ruleset at zero required
+  approvals, with stale-review dismissal and last-push approval off. Keep the
+  main CI protections above. Adding `coworker` and `ci-merge-gate` to native
+  requirements needs a separate release decision. Review the offline drift
+  report before any future change.
 - Re-run the protected main governance audit only once the App inputs are
   configured. The read-only audit is not native merge-control proof. Verify
-  pending/red checks and unresolved threads block merges. Verify eligibility
+  pending or failed required checks and unresolved threads block merges. Verify eligibility
   with a harmless PR that has green current-head checks and zero approvals.
   Record the rule, SHA and check IDs without secrets in #484 and #727.
   No actual merge or production activation is authorized by this checklist.
