@@ -145,8 +145,11 @@ exact `main` SHA and successful CI. The privileged audit verifies native
 protection. The post-approval audit rechecks that protection before the worker
 workflow uses staging credentials to access the database or mutate Render.
 
-After configuring both environments, confirm `governance-audit` passes on the
-current `main` push, then run **PA-10 staging prerequisite preflight**. Do not
+Confirm `governance-audit` passes on the current `main` push using the
+`main-ci` policy. Only `test-and-build` needs to be a required native check
+for that audit. Before **PA-10 staging prerequisite preflight**, verify both
+environments and the [full V-01 release policy](../docs/V01_GOVERNANCE_RULESET_AUDIT.md#main-ci-and-release-qualification),
+which also requires native `coworker` and `ci-merge-gate` checks. Do not
 run the worker-provision workflow without separate explicit approval for its
 paid Render plan.
 

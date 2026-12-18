@@ -1,6 +1,10 @@
 name: Audit native Shuddho main protection
 description: Verify the current main ruleset using a repository-scoped GitHub App installation token.
 inputs:
+  policy:
+    description: Use release protection unless the main push CI workflow explicitly selects main-ci.
+    default: release
+    required: false
   client-id:
     description: Client ID of the Shuddho ruleset audit GitHub App.
     required: true
@@ -48,4 +52,5 @@ runs:
       env:
         GITHUB_TOKEN: ${{ github.token }}
         GITHUB_RULESET_AUDIT_TOKEN: ${{ steps.installation.outputs.token }}
-      run: python3 -m scripts.main_protection_audit --repository "$GITHUB_REPOSITORY"
+        AUDIT_POLICY: ${{ inputs.policy }}
+      run: python3 -m scripts.main_protection_audit --repository "$GITHUB_REPOSITORY" --policy "$AUDIT_POLICY"

@@ -64,6 +64,97 @@ def test_exact_main_ruleset_with_independent_review_and_two_checks_is_candidate(
     assert audit_governance(protected_branch(), [approved_ruleset()]) == 123
 
 
+def main_ci_ruleset():
+    rule = approved_ruleset()
+    rule["rules"][2]["parameters"].update(
+        required_approving_review_count=0, dismiss_stale_reviews_on_push=False,
+        require_last_push_approval=False,
+    )
+    rule["rules"][3]["parameters"]["required_status_checks"] = [
+        {"context": "test-and-build", "integration_id": 15368}
+    ]
+    return rule
+
+
+def test_main_ci_accepts_operating_policy_without_granting_release_clearance():
+    rule = main_ci_ruleset()
+    assert audit_governance(protected_branch(), [rule], main_ci=True) == 123
+    assert audit_governance(protected_branch(), [approved_ruleset()], main_ci=True) == 123
+    with pytest.raises(GovernanceAuditError, match="V-01"):
+        audit_governance(protected_branch(), [rule])
+
+
+@pytest.mark.parametrize("mutate,reason", [
+    (lambda r: r.pop("bypass_actors"), "redacted"),
+    (lambda r: r.update(bypass_actors=[{"actor_type": "Integration"}]), "ruleset"),
+    (lambda r: r.update(source="other/Shuddho"), "ruleset"),
+    (lambda r: r["rules"].pop(1), "ruleset"),
+    (lambda r: r["rules"][2]["parameters"].update(required_review_thread_resolution=False), "ruleset"),
+    (lambda r: r["rules"][3]["parameters"].update(strict_required_status_checks_policy=False), "ruleset"),
+    (lambda r: r["rules"][3]["parameters"].update(required_status_checks=[]), "ruleset"),
+    (lambda r: r["rules"][3]["parameters"]["required_status_checks"][0].update(context="coworker"), "ruleset"),
+    (lambda r: r["rules"][3]["parameters"]["required_status_checks"][0].update(integration_id=1), "ruleset"),
+])
+def test_main_ci_still_fails_closed(mutate, reason):
+    rule = main_ci_ruleset()
+    mutate(rule)
+    with pytest.raises(GovernanceAuditError, match=reason):
+        audit_governance(protected_branch(), [rule], main_ci=True)
+
+
+@pytest.mark.parametrize("override", [
+    {}, {"GITHUB_EVENT_NAME": "pull_request"}, {"GITHUB_REF": "refs/heads/topic"},
+    {"GITHUB_REPOSITORY": "other/Shuddho"}, {"GITHUB_RULESET_AUDIT_TOKEN": ""},
+    {"GITHUB_WORKFLOW_REF": "rumman52/Shuddho/.github/workflows/provision-pa10-staging-worker.yml@refs/heads/main"},
+])
+def test_main_ci_cli_is_bound_to_protected_push(monkeypatch, capsys, override):
+    from scripts import main_protection_audit as mod
+
+    context = {
+        "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main",
+        "GITHUB_REPOSITORY": "rumman52/Shuddho",
+        "GITHUB_WORKFLOW_REF": "rumman52/Shuddho/.github/workflows/ci.yml@refs/heads/main",
+        "GITHUB_TOKEN": "workflow", "GITHUB_RULESET_AUDIT_TOKEN": "installation",
+    }
+    for key, value in {**context, **override}.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr("sys.argv", ["audit", "--policy", "main-ci"])
+
+    def read(url, token):
+        assert not override, "reject invalid contexts before GitHub access"
+        if url.endswith("/branches/main"):
+            assert token == "installation"
+            return protected_branch()
+        if url.endswith("/rulesets/123"):
+            assert token == "installation"
+            return main_ci_ruleset()
+        assert token == "workflow" and "/rulesets?" in url
+        return [main_ci_ruleset()]
+
+    monkeypatch.setattr(mod, "_get_json", read)
+    if override:
+        with pytest.raises(SystemExit) as error:
+            mod.main()
+        assert error.value.code == 1
+    else:
+        mod.main()
+        result = json.loads(capsys.readouterr().out)
+        assert result["policy"] == "main-ci" and result["qualified"] is False
+        assert result["ruleset_id"] == 123
+
+
+def test_only_main_push_opts_in_to_main_ci_policy():
+    action = Path(".github/actions/audit-main-ruleset/action.yml").read_text()
+    assert "    default: release" in action.split("  policy:", 1)[1].split("runs:", 1)[0]
+    assert "AUDIT_POLICY: ${{ inputs.policy }}" in action
+    assert '--policy "$AUDIT_POLICY"' in action
+    workflows = Path(".github/workflows")
+    ci = (workflows / "ci.yml").read_text().split("\n  governance-audit:\n", 1)[1]
+    assert "policy: main-ci" in ci
+    for name in ("pa10-staging-prerequisite-preflight.yml", "provision-pa10-staging-worker.yml"):
+        assert "policy: main-ci" not in (workflows / name).read_text()
+
+
 def test_missing_branch_protection_and_missing_rules_are_rejected():
     with pytest.raises(GovernanceAuditError, match="branch protection"):
         audit_governance({"name": "main", "protected": False}, [approved_ruleset()])
