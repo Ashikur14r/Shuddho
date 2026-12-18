@@ -20,11 +20,11 @@ Reviewed on 12 October 2026 (Asia/Dhaka). Baseline: main `ed1467d3e9ce230d1a8d9b
 
 For historical context see the [release-readiness refresh — 30 October 2026](RELEASE_READINESS_REFRESH_2026-10-30.md), then [ROADMAP.md](ROADMAP.md) and [CHATBOT_WORKFLOW.md](CHATBOT_WORKFLOW.md). Older sections in [PROGRESS.md](PROGRESS.md) are historical snapshots; use the dated refresh for current platform state.
 For the requested three-stage execution, use [THREE_STEP_EXECUTION.md](THREE_STEP_EXECUTION.md)
-and refresh [PROGRESS.md](PROGRESS.md) before starting the next task.
+and read the relevant [task notes](progress/) before starting the next task.
 The versioned architecture/core acceptance tracker is [ARCHITECTURE_CORE_ACCEPTANCE_INVENTORY_V1.md](ARCHITECTURE_CORE_ACCEPTANCE_INVENTORY_V1.md).
 The target contract is [SPEC.md](SPEC.md); the implementation queue is
 [2026-10-12-coworker-evolution.md](../superpowers/plans/2026-10-12-coworker-evolution.md).
-Copy [TASK_TEMPLATE.md](TASK_TEMPLATE.md) for each PR and update [PROGRESS.md](PROGRESS.md) at handoff.
+Copy [TASK_TEMPLATE.md](TASK_TEMPLATE.md) once per PR using the [progress directory instructions](progress/README.md). Leave [PROGRESS.md](PROGRESS.md) as an archive.
 
 A reusable coding skill lives in `.agents/skills/shuddho-engineering`.
 It helps a coding assistant build Shuddho; it is not a new tool installed into Shuddho's production agent.

@@ -46,7 +46,7 @@ codex/coworker-roadmap-coding-kit-20261012; inspect runtime code on
 fresh main or the explicitly selected repair branch. Inspect existing
 chaos PR #361 before creating a duplicate CW-01 implementation PR.
 Read root AGENTS.md, .agents/skills/shuddho-engineering/SKILL.md,
-docs/coworker-roadmap/README.md, SPEC.md, ROADMAP.md, PROGRESS.md,
+docs/coworker-roadmap/README.md, SPEC.md, ROADMAP.md, the relevant progress/ notes,
 and docs/superpowers/plans/2026-10-12-coworker-evolution.md.
 Refresh main SHA, open relevant PRs, required CI results, and deployed
 evidence if accessible. Treat historical checkpoints as historical.
@@ -76,7 +76,9 @@ CI. Report skipped tests and unavailable checks explicitly.
 Self-review authorization, state ownership, retries, failure outcomes,
 tenant isolation, credentials, cancellation, budgets and rollback.
 Open a draft PR with behavior changes and exact validation evidence.
-Update PROGRESS.md without converting code completion into live qualification.
+Save one task note in docs/coworker-roadmap/progress/ following its README.
+Reuse the same file when resuming. Preserve the PROGRESS.md archive.
+Keep source completion and live qualification separate.
 ```
 
 ## First task prompt: CW-01
@@ -117,7 +119,8 @@ Return findings or state the inspected scope and residual unverified risks.
 ## Resume prompt
 
 ```text
-Resume Shuddho from docs/coworker-roadmap/PROGRESS.md.
+Resume Shuddho from the matching note in docs/coworker-roadmap/progress/.
+Look in PROGRESS.md and older PROGRESS_PR_* files for historical tasks.
 Verify the saved branch/PR/head still exists and refresh CI/review status.
 Read the last task's exact unfinished item and continue it first.
 Do not redo completed implementation, silently widen scope, or equate
