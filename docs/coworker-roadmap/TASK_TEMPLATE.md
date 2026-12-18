@@ -1,5 +1,7 @@
 # CW-XX task contract
 
+<!-- Copy once into docs/coworker-roadmap/progress/ following its README. -->
+
 - Objective and user-visible behavior:
 - Dependency tasks and current evidence:
 - Base branch/SHA:

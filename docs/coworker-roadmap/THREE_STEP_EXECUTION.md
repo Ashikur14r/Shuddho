@@ -86,5 +86,5 @@ the roadmap exists. Do not automatically merge, provision paid services,
 activate production, send external messages or execute purchases.
 ```
 
-Use PROGRESS.md to resume; use the full task's dependencies/acceptance criteria
+Resume from the [task notes](progress/) and use the full task's dependencies/acceptance criteria
 when this overview omits an implementation detail.

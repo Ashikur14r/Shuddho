@@ -1,0 +1,39 @@
+name: Refresh next PR
+
+on:
+  push:
+    branches: [main]
+  workflow_run:
+    workflows: [CI]
+    types: [requested]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  refresh:
+    if: >-
+      github.repository == 'rumman52/Shuddho' && github.ref == 'refs/heads/main' &&
+      (github.event_name != 'workflow_run' ||
+       (github.event.workflow_run.event == 'pull_request' &&
+        github.event.workflow_run.head_repository.full_name == github.repository))
+    concurrency:
+      group: refresh-next-pr
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      # Never check out a PR head, consume its artifacts or interpolate its data.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/refresh_next_pr.py
+          sparse-checkout-cone-mode: false
+      - name: Update only the next clean branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I scripts/refresh_next_pr.py

@@ -8,7 +8,7 @@ description: Plan, implement, debug, review and qualify Shuddho coworker changes
 ## Establish source truth
 
 1. Locate the Shuddho checkout or authorized GitHub connection. Read root AGENTS.md.
-2. Read docs/coworker-roadmap/README.md, SPEC.md and PROGRESS.md. Read ROADMAP.md and the relevant CW task in docs/superpowers/plans/2026-10-12-coworker-evolution.md.
+2. Read docs/coworker-roadmap/README.md, SPEC.md and the relevant task notes under docs/coworker-roadmap/progress/. Consult PROGRESS.md for older history. Read ROADMAP.md and the relevant CW task in docs/superpowers/plans/2026-10-12-coworker-evolution.md.
 3. Refresh default-branch SHA, relevant open PRs, exact-head CI and accessible deployed identity. Treat report/checkpoint timestamps as historical. Do not infer production readiness from merge history.
 4. Choose the first dependency-ready unfinished task within the user's scope. Start CW-01 unless fresher source/evidence shows it is done. Reuse completed PA/TX foundations.
 5. If this skill is copied outside its repository, use the authorized Shuddho repo to obtain these documents; ask for the repo only if it cannot be identified. Do not infer contents from filenames.
@@ -64,4 +64,4 @@ This skill supplies coding workflow, not standing approval for paid provisioning
 
 Review races, ownership, exact approval hashes, uncertainty, cancellation/revocation, budgets, egress, old readers/histories and misleading status claims. Fix concrete defects and rerun affected checks.
 
-Update PROGRESS.md with implemented/repository/staging/production/activation levels separately, exact final head, checks and counts, external blockers, flags/authority, residual findings, and next action. Do not mark the full roadmap complete because the coding kit or one PR exists.
+Keep one task note per PR under `docs/coworker-roadmap/progress/` as described in its README. Preserve the shared PROGRESS.md archive. Record implementation, repository, staging, production and activation separately, including check counts, blockers, flags/authority, residual findings and the next action. Record final head and checks on the PR to avoid a new commit just to document its own SHA. Do not mark the full roadmap complete because the coding kit or one PR exists.

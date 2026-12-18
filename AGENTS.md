@@ -116,8 +116,11 @@ For Shuddho coworker architecture, agent, proactive automation, transactions or
 qualification work, read `.agents/skills/shuddho-engineering/SKILL.md` and
 `docs/coworker-roadmap/README.md`. The roadmap extends existing implementations;
 refresh main/PR/CI state before choosing a task. Implement one bounded task per PR,
-record progress in `docs/coworker-roadmap/PROGRESS.md`, and distinguish source/CI
-completion from real staging qualification and production activation.
+and distinguish source/CI completion from real staging qualification and
+production activation. For each PR, copy the task template to a unique file in
+`docs/coworker-roadmap/progress/` using the naming rule in its README. Update
+only that task's note on retries. Keep `PROGRESS.md` as a historical archive.
+Do not update a shared index or refresh every open branch when main moves.
 
 The kit does not authorize production activation, paid provisioning or external
 transactions. Preserve all existing project instructions above.
