@@ -56,6 +56,12 @@ staging or production authority.
   `V01_RULESET_APP_CLIENT_ID` and environment secret
   `V01_RULESET_APP_PRIVATE_KEY`. The existing PA-10 runbook separately describes
   the already-approved `pa10-staging` binding; do not change staging in WP01.
+- Use the complete downloaded PEM, including both boundary lines. The SHA256
+  fingerprint shown on the App page cannot sign a token. Main CI can also
+  restore missing boundaries around an intact PKCS#1 RSA body after a local
+  OpenSSL check. Only a boolean is written to the step output. The saved
+  secret stays unchanged. Incomplete key data requires a fresh copy of the
+  full PEM. The release policy continues to use the original input directly.
 - Install the dedicated App on Shuddho only, with repository Contents: Read
   and Administration: Read and write (needed for unredacted bypass actors).
   Do not add the App to the ruleset bypass list.
