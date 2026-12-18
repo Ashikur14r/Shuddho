@@ -15,8 +15,10 @@ runs:
   using: composite
   steps:
     - name: Validate governance App inputs
+      id: validate
       shell: bash
       env:
+        AUDIT_POLICY: ${{ inputs.policy }}
         RULESET_APP_CLIENT_ID: ${{ inputs.client-id }}
         RULESET_APP_PRIVATE_KEY: ${{ inputs.private-key }}
       run: |
@@ -30,13 +32,29 @@ runs:
           echo "::error::BLOCKED_OPERATOR: Configure V01_RULESET_APP_PRIVATE_KEY in the approved GitHub Actions environment."
           missing=1
         fi
-        exit "$missing"
+        if (( missing )); then exit 1; fi
+
+        # A copy of the complete RSA body can omit both PEM delimiters.
+        # Validate via stdin and export only a boolean, never the key.
+        if [[ "$AUDIT_POLICY" == main-ci && "$RULESET_APP_PRIVATE_KEY" != *-----* ]]; then
+          if [[ ! "$RULESET_APP_PRIVATE_KEY" =~ ^[A-Za-z0-9+/=[:space:]]+$ ]] ||
+             ! printf '%s\n' '-----BEGIN RSA PRIVATE KEY-----' "$RULESET_APP_PRIVATE_KEY" '-----END RSA PRIVATE KEY-----' |
+               openssl rsa -check -noout -passin pass: >/dev/null 2>&1; then
+            echo "::error::BLOCKED_OPERATOR: Replace V01_RULESET_APP_PRIVATE_KEY with the complete GitHub App PEM file."
+            exit 1
+          fi
+          echo 'wrap_rsa=true' >> "$GITHUB_OUTPUT"
+        fi
     - name: Mint installation token for Shuddho ruleset audit
       id: installation
       uses: actions/create-github-app-token@1b10c78c7865c340bc4f6099eb2f838309f1e8c3 # v3.1.1
       with:
         client-id: ${{ inputs.client-id }}
-        private-key: ${{ inputs.private-key }}
+        # The pinned action expands literal backslash-n sequences at import.
+        private-key: >-
+          ${{ steps.validate.outputs.wrap_rsa == 'true' &&
+              format('-----BEGIN RSA PRIVATE KEY-----\n{0}\n-----END RSA PRIVATE KEY-----', inputs.private-key)
+              || inputs.private-key }}
         owner: rumman52
         repositories: Shuddho
         permission-contents: read
