@@ -234,6 +234,36 @@ _SEND_MARKERS = (
     "ارسل",
 )
 
+_EMAIL_REVISION_PREFIXES = (
+    "revise ",
+    "rewrite ",
+    "edit ",
+    "translate ",
+    "update ",
+    "ترجم ",
+    "عدّل ",
+    "editar ",
+    "revisar ",
+)
+
+_EMAIL_REVISION_BANGLA_MARKERS = ("পরিবর্তন", "সংশোধন")
+
+_EMAIL_SEND_NEGATIONS = (
+    "do not send",
+    "don't send",
+    "do not email",
+    "not send",
+    "never send",
+    "পাঠাবে না",
+    "পাঠাবেন না",
+    "পাঠিও না",
+    "لا ترسل",
+    "no enviar",
+)
+_EMAIL_SEND_NEGATION_PATTERN = re.compile(
+    r"(?<!\w)(?:" + "|".join(map(re.escape, _EMAIL_SEND_NEGATIONS)) + r")(?!\w)"
+)
+
 _DRAFT_ONLY_MARKERS = (
     "draft",
     "prepare a draft",
@@ -548,7 +578,9 @@ def qualify_agent_goal(
         )
 
     # Consequential connected actions are kept out of ordinary tool planning.
-    email_action = _has_any(text, _EMAIL_MARKERS) and _has_any(text, _SEND_MARKERS)
+    email_requested = _has_any(text, _EMAIL_MARKERS)
+    email_action_text = _EMAIL_SEND_NEGATION_PATTERN.sub(" ", text) if email_requested else text
+    email_action = email_requested and _has_any(email_action_text, _SEND_MARKERS)
     calendar_action = _has_any(text, ("calendar", "schedule a meeting", "schedule meeting", "add an event", "create an event"))
     social_action = _has_any(text, ("linkedin", "facebook", "social")) and _has_any(text, ("publish", "post"))
     document_share_action = (
@@ -635,12 +667,16 @@ def qualify_agent_goal(
             )
         elif name == "email.draft":
             matched = _has_any(text, phrases) or (
-                _has_any(text, _EMAIL_MARKERS)
+                email_requested
                 and (
                     _has_any(text, _DRAFT_ONLY_MARKERS)
                     or (
-                        text.removeprefix("please ").startswith(("revise ", "rewrite ", "edit ", "translate "))
-                        and not _has_any(text, _ACTION_VERBS + _SEND_MARKERS)
+                        (
+                            email_action_text != text
+                            or text.removeprefix("please ").startswith(_EMAIL_REVISION_PREFIXES)
+                            or _has_any(text, _EMAIL_REVISION_BANGLA_MARKERS)
+                        )
+                        and not _has_any(email_action_text, _ACTION_VERBS + _SEND_MARKERS)
                     )
                 )
             )

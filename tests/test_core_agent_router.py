@@ -241,3 +241,42 @@ def test_email_revision_respects_disabled_work_capability():
     assert route.reason_code == "capability_disabled"
     assert route.capability_available is False
     assert route.tools == []
+
+
+@pytest.mark.parametrize("goal", [
+    "Revise the original email in Arabic only. Do not send it.",
+    "Rewrite the team email in Arabic; don't send.",
+    "Edit the email draft and keep it unsent.",
+    "আগের ইমেইলটা আরবিতে সংশোধন করো, পাঠাবে না।",
+    "Update the selected email in Bangla.",
+    "Revisar el correo original en árabe. No enviar.",
+    "ترجم البريد الأصلي. لا ترسل.",
+])
+def test_email_revision_routes_to_private_drafting_without_send(goal):
+    route = qualify_agent_goal(goal, settings())
+    assert route.execution == "agent_run"
+    assert route.tools == ["email.draft"]
+    assert route.capability == "email"
+    assert route.consequential is False
+
+
+@pytest.mark.parametrize("goal", [
+    "Send this email to the finance team.",
+    "Please send the revised email now.",
+    "Revise the email. Do not send it yet. Send it to the finance team tomorrow.",
+])
+def test_explicit_email_send_remains_consequential_after_revision_support(goal):
+    route = qualify_agent_goal(goal, settings())
+    assert route.execution == "actions"
+    assert route.capability == "email"
+    assert route.consequential is True
+
+
+@pytest.mark.parametrize("goal", [
+    "The email update is complete.",
+    "Revise the email and delete it. Do not send it.",
+])
+def test_email_revision_markers_do_not_admit_status_or_destructive_requests(goal):
+    route = qualify_agent_goal(goal, settings())
+    assert route.execution == "unsupported"
+    assert route.tools == []
