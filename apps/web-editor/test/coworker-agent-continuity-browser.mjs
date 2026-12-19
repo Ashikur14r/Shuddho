@@ -162,11 +162,12 @@ export async function verifyConversationAgentContinuity(page) {
     // The previous chat mounted while v3 was off. Reopen it like a user after
     // rollout and verify the authenticated capabilities before testing admission.
     const [manifest] = await Promise.all([
-      page.waitForResponse(response => response.url() === new URL("/api/v1/runtime-manifest", fixture).href
+      page.waitForResponse(response => response.url() === new URL("/api/v1/runtime-manifest?editor_route_support=true", fixture).href
         && response.request().method() === "GET" && response.ok()),
       page.reload(),
     ]);
-    const { capabilities } = await manifest.json();
+    const { capabilities, editor_route_support } = await manifest.json();
+    assert.equal(editor_route_support.conversation_task_briefs, true);
     assert.equal(capabilities.agent_runtime, true);
     assert.equal(capabilities.runtime_v3, true);
 

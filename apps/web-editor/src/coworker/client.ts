@@ -617,7 +617,15 @@ export class CoworkerClient {
     return (await this.response(path, options)).json() as Promise<T>;
   }
   runtimeManifest(signal?: AbortSignal) {
-    return this.json<{ capabilities: { agent_runtime?: boolean; runtime_v3?: boolean; conversation_replies?: boolean; grounded_conversation_replies?: boolean; projects?: boolean; fly_github?: boolean } }>("/api/v1/runtime-manifest", { signal });
+    return this.json<{
+      capabilities: { agent_runtime?: boolean; runtime_v3?: boolean; conversation_replies?: boolean; grounded_conversation_replies?: boolean; projects?: boolean; fly_github?: boolean };
+      editor_route_support?: {
+        conversation_task_briefs?: boolean;
+        weekly_briefing_create?: boolean;
+        document_metadata?: boolean;
+        artifact_metadata?: boolean;
+      };
+    }>("/api/v1/runtime-manifest?editor_route_support=true", { signal });
   }
   async replyToConversationMessageStream(
     id: string, messageId: string, sequence: number,

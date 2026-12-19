@@ -26,13 +26,7 @@ from services.coworker.migrate import (
     migration_config,
 )
 
-pytestmark = [
-    pytest.mark.coworker_integration,
-    pytest.mark.skipif(
-        not os.getenv("SHUDDHO_TEST_POSTGRES_URL"),
-        reason="Requires a disposable PostgreSQL 17 or 18 CI service",
-    ),
-]
+pytestmark = pytest.mark.coworker_integration
 
 MERGE = "0072_merge_0071_heads"
 HEAD = "0073_worker_runtime_identity"
@@ -186,6 +180,10 @@ def _old_reader(url: str, expected_account: tuple[str, str, str]) -> None:
 
 
 @pytest.mark.parametrize("first_parent", PARENTS)
+@pytest.mark.skipif(
+    not os.getenv("SHUDDHO_TEST_POSTGRES_URL"),
+    reason="Requires a disposable PostgreSQL 17 or 18 CI service",
+)
 def test_dual_0071_first_parent_upgrade_merge_rollback_and_replay(first_parent):
     with _disposable_database() as url:
         config = migration_config(url)

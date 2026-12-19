@@ -29,10 +29,10 @@ export function nextDhaka(day: number, time: string, now: number) {
   return local.toISOString();
 }
 
-type Props = { client: CoworkerClient; project: ProjectDetail; messageId: string; text: string };
+type Props = { client: CoworkerClient; project: ProjectDetail; messageId: string; text: string; creationAvailable: boolean };
 type Binding = { goal: PersonalGoal; automation: PersonalAutomation };
 
-export default function WeeklyBriefing({ client, project, messageId, text }: Props) {
+export default function WeeklyBriefing({ client, project, messageId, text, creationAvailable }: Props) {
   const intent = weeklyIntent(text);
   const bn = /[\u0980-\u09ff]/.test(text);
   const tr = (local: string, other: string) => bn ? local : other;
@@ -59,6 +59,8 @@ export default function WeeklyBriefing({ client, project, messageId, text }: Pro
   const language = choice === "custom" ? custom : choice;
   const [now, setNow] = useState(Date.now);
   const active = useRef<CoworkerClient | null>(client);
+  const creationAvailableRef = useRef(creationAvailable);
+  creationAvailableRef.current = creationAvailable;
   useEffect(() => {
     active.current = client;
     return () => { active.current = null; };
@@ -66,6 +68,9 @@ export default function WeeklyBriefing({ client, project, messageId, text }: Pro
 
   if (!intent) return null;
   const revise = intent === "revise";
+  if (!revise && !creationAvailable) return <p role="status" lang={bn ? "bn" : "en"}>{tr(
+    "সাপ্তাহিক রিপোর্ট তৈরি এখন এই সার্ভারে উপলব্ধ নয়।", "Weekly briefing creation is unavailable on this server."
+  )}</p>;
   const binding = bindings.find(b => b.automation.id === target);
   const changed = binding && binding.goal.revision !== binding.automation.goal_revision;
   const sources = project.resources.filter(r => r.resource_type === "document");
@@ -82,12 +87,13 @@ export default function WeeklyBriefing({ client, project, messageId, text }: Pro
     : tr("সাপ্তাহিক সারাংশ পর্যালোচনা", "Review weekly briefing");
 
   async function review() {
+    if (active.current !== client || (!revise && !creationAvailableRef.current)) return;
     setBusy(true); setError("");
     try {
       const [goals, schedules, reads] = await Promise.all([
         client.goals(), client.automations(), client.connectorReadGrants(),
       ]);
-      if (active.current !== client) return;
+      if (active.current !== client || (!revise && !creationAvailableRef.current)) return;
       if (!goals.enabled || !schedules.enabled) throw new Error(tr("স্বয়ংক্রিয় কাজ চালু নেই।", "Scheduling is disabled."));
       setBindings(schedules.automations.flatMap(automation => {
         const goal = goals.goals.find(g => g.id === automation.goal_id && g.state === "active" && g.project_id === project.id);
@@ -104,12 +110,12 @@ export default function WeeklyBriefing({ client, project, messageId, text }: Pro
 
   async function approve(event: FormEvent) {
     event.preventDefault();
-    if (busy || !ready) return;
+    if (busy || !ready || active.current !== client || (!revise && !creationAvailableRef.current)) return;
     setBusy(true); setError("");
     try {
       if (!revise && calendar && !uncertain) {
         const { subscription } = await client.connectorReadSubscription(calendar);
-        if (active.current !== client) return;
+        if (active.current !== client || !creationAvailableRef.current) return;
         if (subscription?.grant_id !== calendar || !["active", "renewing"].includes(subscription.state)
           || !subscription.expires_at || !(Date.parse(subscription.expires_at) > Date.now()))
           throw new Error(tr("ক্যালেন্ডার সিঙ্ক চালু করুন অথবা ক্যালেন্ডার সরিয়ে দিন।", "Enable calendar sync or remove this calendar."));
@@ -122,7 +128,7 @@ export default function WeeklyBriefing({ client, project, messageId, text }: Pro
         setSaved(await client.updateAutomation(binding.automation.id, binding.automation.revision, {
           goal_revision: binding.goal.revision, output_language: language,
         }));
-      } else if (!revise) {
+      } else if (!revise && active.current === client && creationAvailableRef.current) {
         try {
           const schedule = await client.createWeeklyBriefing({
             objective: text, project_id: project.id, document_ids: documents.slice().sort(),
