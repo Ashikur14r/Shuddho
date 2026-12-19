@@ -9,8 +9,10 @@
   `0a5e5bab` (19 Dec 2026). Existing DeepSeek default and explicit Gemma
   rollback remain unchanged.
 - Base branch/SHA: `main` / `0a5e5bab`.
-- Work branch/PR: `feat/prompt-library-20261219` (PR not opened; no authenticated
-  GitHub CLI available in this environment).
+- Work branch/PR: `feat/prompt-library-20261219`, PR #1120
+  (`https://github.com/rumman52/Shuddho/pull/1120`) via contributor fork
+  `Ashikur14r/Shuddho` (environment git credentials have no write access to
+  `rumman52/Shuddho`; GitHub CLI is not authenticated).
 - Existing interfaces to reuse: `services/api/shuddho_api/ai_review_schema.py`,
   `services/api/shuddho_api/app.py`, `services/coworker/content_generation.py`,
   `services/coworker/conversation_replies.py`, `/api/check` diagnostics,
@@ -83,8 +85,8 @@
     its import chain reaches `scripts/fly_stdio_profile.py` (`import resource`);
     the prompt-library conversation consistency test runs via `pytest.importorskip`
     in this environment and passes.
-- Exact-head CI links: Not opened/pushed (no authenticated GitHub CLI available;
-  no push authorized in this environment).
+- Exact-head CI links: PR #1120 opened from `Ashikur14r/Shuddho` fork branch;
+  check run links pending GitHub CI reporting.
 - Self-review findings and resolution:
   1. Frontend normalization did not explicitly copy new prompt provenance fields
      and the gateway fallback response omitted them: propagated through
