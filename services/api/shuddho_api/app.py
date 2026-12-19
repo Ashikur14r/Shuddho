@@ -328,7 +328,20 @@ if coworker_enabled():
     from services.coworker.api import mount as mount_coworker
     from services.coworker.config import Settings as CoworkerSettings
     from services.coworker.container import Container as CoworkerContainer
-    mount_coworker(app, CoworkerContainer.create(CoworkerSettings.from_env()))
+    from services.coworker.migrate import DatabaseReadinessError, check as check_database_revision
+
+    coworker_settings = CoworkerSettings.from_env()
+    # Direct launches and restarts must enforce the same read-only migration
+    # contract as the staging deployment command, before mounting any routes.
+    try:
+        check_database_revision(coworker_settings.database_url)
+    except DatabaseReadinessError:
+        raise
+    except Exception as error:
+        raise DatabaseReadinessError(
+            f"Coworker database readiness failed ({type(error).__name__})."
+        ) from None
+    mount_coworker(app, CoworkerContainer.create(coworker_settings))
 
 normalizer = BanglaNormalizer()
 spell_engine = SpellEngine(
