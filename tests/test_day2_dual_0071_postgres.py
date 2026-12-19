@@ -252,6 +252,132 @@ def test_dual_0071_first_parent_upgrade_merge_rollback_and_replay(first_parent):
         _old_reader(url, sample)
 
 
+@contextmanager
+def _disposable_database_roles():
+    """Provision separate non-privileged logins in the disposable cluster only."""
+    created_roles: list[str] = []
+    root_url = None
+    try:
+        with _disposable_database() as admin_url:
+            # _disposable_database has already validated the local destination
+            # and expected server major before any database or role is created.
+            root_url = _psycopg_url(make_url(
+                os.environ["SHUDDHO_TEST_POSTGRES_URL"]
+            ).render_as_string(hide_password=False))
+            database_url = make_url(admin_url)
+            role_urls = []
+            with psycopg.connect(_psycopg_url(admin_url), autocommit=True) as admin:
+                for purpose in ("migration", "runtime"):
+                    role = f"day2_{purpose}_{uuid.uuid4().hex}"
+                    password = uuid.uuid4().hex
+                    admin.execute(
+                        sql.SQL(
+                            "CREATE ROLE {} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
+                            "NOREPLICATION NOBYPASSRLS PASSWORD {}"
+                        ).format(sql.Identifier(role), sql.Literal(password))
+                    )
+                    created_roles.append(role)
+                    role_urls.append(database_url.set(username=role, password=password))
+                # The migration login owns its schema, not the cluster or DB.
+                admin.execute(
+                    sql.SQL("GRANT CREATE ON DATABASE {} TO {}").format(
+                        sql.Identifier(database_url.database), sql.Identifier(created_roles[0])
+                    )
+                )
+            yield tuple(url.render_as_string(hide_password=False) for url in role_urls)
+        # Drop the disposable database first, releasing all role dependencies.
+    finally:
+        if created_roles:
+            assert root_url is not None
+            with psycopg.connect(root_url, autocommit=True) as admin:
+                for role in reversed(created_roles):
+                    admin.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(role)))
+
+
+@pytest.mark.skipif(
+    not os.getenv("SHUDDHO_TEST_POSTGRES_URL"),
+    reason="Requires a disposable PostgreSQL 17 or 18 CI service",
+)
+def test_clean_setup_with_separate_migration_and_runtime_roles():
+    """A fresh install must work without superuser/runtime DDL privileges."""
+    with _disposable_database_roles() as (migration_url, runtime_url):
+        migration_role = make_url(migration_url).username
+        runtime_role = make_url(runtime_url).username
+
+        # A brand-new database is not ready; checking it must not create a schema.
+        with pytest.raises(DatabaseReadinessError, match="private Coworker schema"):
+            check_current_revision(runtime_url)
+        with psycopg.connect(_psycopg_url(migration_url)) as owner:
+            assert owner.execute(
+                "SELECT to_regnamespace('shuddho_coworker')"
+            ).fetchone() == (None,)
+
+        # Exercise a direct base-to-head migration as a separate, restricted
+        # schema owner rather than the CI cluster's administrator.
+        command.upgrade(migration_config(migration_url), "head")
+        with psycopg.connect(_psycopg_url(migration_url)) as owner:
+            assert owner.execute(
+                "SELECT current_user, pg_get_userbyid(nspowner) FROM pg_namespace "
+                "WHERE nspname = 'shuddho_coworker'"
+            ).fetchone() == (migration_role, migration_role)
+            application_tables = [
+                sql.Identifier("shuddho_coworker", table)
+                for (table,) in owner.execute(
+                    "SELECT table_name FROM information_schema.tables "
+                    "WHERE table_schema = 'shuddho_coworker' AND table_type = 'BASE TABLE' "
+                    "AND table_name <> 'cw_alembic_version'"
+                ).fetchall()
+            ]
+            assert application_tables
+            recipient = sql.Identifier(runtime_role)
+            owner.execute(sql.SQL("GRANT USAGE ON SCHEMA shuddho_coworker TO {}").format(recipient))
+            owner.execute(
+                sql.SQL("GRANT SELECT ON shuddho_coworker.cw_alembic_version TO {}").format(recipient)
+            )
+            owner.execute(
+                sql.SQL("GRANT SELECT, INSERT, UPDATE, DELETE ON {} TO {}").format(
+                    sql.SQL(", ").join(application_tables), recipient
+                )
+            )
+
+        baseline, columns, indexes, constraints = _readback(
+            migration_url, expect_worker_identity=True
+        )
+        assert baseline["revision"] == HEAD
+        assert (NEW_COLUMNS | IDENTITY_COLUMNS) <= columns
+        assert INDEX in indexes and FK in constraints
+        check_current_revision(runtime_url)
+
+        # Read/write application data with the actual runtime login.
+        sample = _seed_synthetic_account(runtime_url)
+        _old_reader(runtime_url, sample)
+        with psycopg.connect(_psycopg_url(runtime_url), autocommit=True) as runtime:
+            assert runtime.execute("SELECT current_user").fetchone() == (runtime_role,)
+            assert runtime.execute(
+                "UPDATE shuddho_coworker.cw_accounts SET storage_bytes = 1 WHERE id = %s "
+                "RETURNING storage_bytes", (sample[0],)
+            ).fetchone() == (1,)
+            assert runtime.execute(
+                "DELETE FROM shuddho_coworker.cw_accounts WHERE id = %s", (sample[0],)
+            ).rowcount == 1
+
+            # Runtime cannot create or alter private tables or mutate the
+            # migration ledger. Use real database error codes, not mocks.
+            for statement in (
+                "CREATE SCHEMA unexpected_schema",
+                "CREATE TABLE shuddho_coworker.unexpected_table (id int)",
+                "ALTER TABLE shuddho_coworker.cw_accounts ADD COLUMN unexpected int",
+                "INSERT INTO shuddho_coworker.cw_alembic_version (version_num) SELECT 'unexpected' WHERE false",
+                "UPDATE shuddho_coworker.cw_alembic_version SET version_num = 'unexpected' WHERE false",
+                "DELETE FROM shuddho_coworker.cw_alembic_version WHERE false",
+                "TRUNCATE shuddho_coworker.cw_alembic_version",
+            ):
+                with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                    runtime.execute(statement)
+        check_current_revision(runtime_url)
+        assert _readback(migration_url, expect_worker_identity=True)[0] == baseline
+
+
 @pytest.mark.parametrize("unsafe_url", [
     "postgresql+psycopg://example:pw@aws-0-us-west-1.pooler.supabase.com:5432/shuddho_coworker_test",
     "postgresql+psycopg://example:pw@localhost:5432/postgres",
