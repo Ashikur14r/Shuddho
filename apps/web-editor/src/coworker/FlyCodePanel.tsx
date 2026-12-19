@@ -16,6 +16,11 @@ export type FlyCodePanelProps = {
 
 const message = (error: unknown) => error instanceof Error ? error.message : "Fly could not complete this request.";
 const activeTest = (test: FlyRepositoryTest) => test.state === "prepared" || test.state === "running";
+// A pre-repository-tests API already returns execution flags, but it does
+// not advertise profiles or implement the test-list/admission/repair routes.
+const repositoryTestProfiles = (status: FlyCodeStatus | null): string[] | null =>
+  Array.isArray(status?.supported_test_profiles) && status.supported_test_profiles.every(profile => typeof profile === "string")
+    ? status.supported_test_profiles : null;
 const unexpired = (value: string) => Number.isFinite(Date.parse(value)) && Date.parse(value) > Date.now();
 const sha256 = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 const emptySha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -141,14 +146,17 @@ export default function FlyCodePanel({ client, projectId, localChanges, parentBu
     const flags = await client.flyCodeStatus(signal);
     if (signal?.aborted || epoch !== scope.current || sequence !== readSequence.current) return;
     setStatus(flags);
+    const testRoutesAvailable = repositoryTestProfiles(flags) !== null;
+    if (!testRoutesAvailable) setTests([]);
     if (!projectId) return;
     const [saved, patches, runs] = await Promise.all([
-      client.flyWorkspace(projectId, signal), client.flyPatchProposals(projectId, signal), client.flyRepositoryTests(projectId, signal),
+      client.flyWorkspace(projectId, signal), client.flyPatchProposals(projectId, signal),
+      testRoutesAvailable ? client.flyRepositoryTests(projectId, signal) : null,
     ]);
     if (signal?.aborted || epoch !== scope.current || sequence !== readSequence.current) return;
     setWorkspace(saved);
     setProposals(patches);
-    setTests(current => reconcileTests(current, runs.items));
+    setTests(current => runs ? reconcileTests(current, runs.items) : []);
     setSelected(current => {
       const latest = current && patches.find(item => item.id === current.id);
       if (!current || !latest) return null;
@@ -169,14 +177,15 @@ export default function FlyCodePanel({ client, projectId, localChanges, parentBu
     return () => { scope.current += 1; readSequence.current += 1; controller.abort(); busyCallback.current(false); };
   }, [refresh]);
 
-  const pending = tests.some(activeTest);
+  const testProfiles = repositoryTestProfiles(status);
+  const pending = testProfiles !== null && tests.some(activeTest);
   useEffect(() => {
     if (!projectId || !pending) return;
     const controller = new AbortController();
     const epoch = scope.current;
     let reading = false;
     const timer = globalThis.setInterval(() => {
-      if (reading || operation.current) return;
+      if (reading || operation.current || repositoryTestProfiles(latest.current.status) === null) return;
       reading = true;
       const sequence = ++readSequence.current;
       void client.flyRepositoryTests(projectId, controller.signal).then(value => {
@@ -241,7 +250,7 @@ export default function FlyCodePanel({ client, projectId, localChanges, parentBu
     selected.review.review_sha256 === selected.review_sha256 && unexpired(selected.review.expires_at));
   const mutable = Boolean(projectId && workspace && status?.generation_enabled && !busy);
   const sameEditorSnapshot = Boolean(workspace?.revision && workspace.project_id === projectId && editorManifestSha256 === workspace.sha256 && !localChanges);
-  const testEnabled = Boolean(status?.repository_execution_enabled && status.supported_test_profiles?.includes(testProfile));
+  const testEnabled = Boolean(status?.repository_execution_enabled && testProfiles?.includes(testProfile));
   const casePreview = functionalPreview(workspace, caseManifestPath);
   const caseSelectionReady = testProfile === "python_unittest" || Boolean(casePreview);
 
@@ -283,7 +292,7 @@ export default function FlyCodePanel({ client, projectId, localChanges, parentBu
           liveFile?.version_id === casePreview?.file.version_id && liveFile?.sha256 === casePreview?.file.sha256));
     };
     if (!sameSnapshot() || latest.current.tests.some(activeTest) || !latest.current.status?.repository_execution_enabled ||
-      !latest.current.status.supported_test_profiles?.includes(testProfile)) return;
+      !repositoryTestProfiles(latest.current.status)?.includes(testProfile)) return;
     const patch = proposals.find(item => item.state === "applied" && item.applied_revision === workspace.revision && item.applied_manifest_sha256 === workspace.sha256);
     const options: FlyTestOptions = testProfile === "python_stdio_v1"
       ? { profile: testProfile, case_manifest_path: caseManifestPath } : { profile: testProfile };
@@ -320,12 +329,12 @@ export default function FlyCodePanel({ client, projectId, localChanges, parentBu
   }
 
   function repair(test: FlyRepositoryTest) {
-    if (!status?.automated_repair_enabled || !sameEditorSnapshot || test.state !== "failed" || !workspace ||
+    if (!testProfiles || !status?.automated_repair_enabled || !sameEditorSnapshot || test.state !== "failed" || !workspace ||
       test.fly_workspace_revision !== workspace.revision || test.fly_manifest_sha256 !== workspace.sha256) return;
     const sameSnapshot = () => {
       const live = latest.current;
       return live.client === client && live.projectId === projectId && !live.localChanges &&
-        !live.parentBusy && live.status?.automated_repair_enabled && live.editorManifestSha256 === workspace.sha256 &&
+        !live.parentBusy && repositoryTestProfiles(live.status) !== null && live.status?.automated_repair_enabled && live.editorManifestSha256 === workspace.sha256 &&
         live.workspace?.project_id === projectId && live.workspace.revision === workspace.revision && live.workspace.sha256 === workspace.sha256 &&
         live.tests.some(item => item.id === test.id && item.state === "failed" && item.fly_project_id === projectId &&
           item.fly_workspace_revision === workspace.revision && item.fly_manifest_sha256 === workspace.sha256);
@@ -409,7 +418,7 @@ export default function FlyCodePanel({ client, projectId, localChanges, parentBu
         <label>Test profile <select aria-label="Repository test profile" value={testProfile} disabled={Boolean(busy) || pending}
           onChange={event => { if (event.target.value === "python_unittest" || event.target.value === "python_stdio_v1") setTestProfile(event.target.value); }}>
           <option value="python_unittest">Repository unittest diagnostics</option>
-          {status?.supported_test_profiles?.includes("python_stdio_v1") && <option value="python_stdio_v1">Python stdin/stdout cases</option>}
+          {testProfiles?.includes("python_stdio_v1") && <option value="python_stdio_v1">Python stdin/stdout cases</option>}
         </select></label>
         {testProfile === "python_unittest" ? <>
           <p>Runs the saved Python test files with the standard library. Project dependencies are not installed.</p>
@@ -430,7 +439,7 @@ export default function FlyCodePanel({ client, projectId, localChanges, parentBu
         {!testEnabled && <p>Repository tests are unavailable in this environment.</p>}
         <button type="button" disabled={!testEnabled || !caseSelectionReady || !sameEditorSnapshot || Boolean(busy) || pending} onClick={runTests}>
           {testProfile === "python_stdio_v1" ? "Run reviewed cases" : "Run repository tests"}</button>
-        {tests.map(item => <article key={item.id} className="rukh-fly-code-test-result">
+        {testProfiles !== null && tests.map(item => <article key={item.id} className="rukh-fly-code-test-result">
           <header><strong>{flyTestState(item)}</strong><span>{admittedProfile(item) ?? "Unavailable profile"}</span></header>
           <p>Tested revision {item.fly_workspace_revision} · <code>{item.fly_manifest_sha256}</code></p>
           {item.result.repository_test && <p>{verifiedFunctionalResult(item) ? "Verified cases: " : "Reported counts: "}{item.result.repository_test.tests_run} tests · {item.result.repository_test.failures} failures · {item.result.repository_test.errors} errors · {item.result.repository_test.skipped} skipped</p>}
@@ -439,6 +448,7 @@ export default function FlyCodePanel({ client, projectId, localChanges, parentBu
           {item.result.exit_code !== undefined && <p>Exit status: {item.result.exit_code}</p>}
           {item.error_code && <p role="status">{item.error_code}</p>}
           {activeTest(item) && <button type="button" disabled={Boolean(busy)} onClick={() => perform("cancel", async current => {
+            if (repositoryTestProfiles(latest.current.status) === null) return;
             const cancelled = await client.cancelFlyRepositoryTest(projectId, item.id);
             if (current()) setTests(items => items.map(value => value.id === item.id ? cancelled : value));
           })}>Cancel tests</button>}

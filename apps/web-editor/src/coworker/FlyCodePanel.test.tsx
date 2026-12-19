@@ -4,7 +4,7 @@ import test from "node:test";
 import React from "react";
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from "react-test-renderer";
 import FlyCodePanel, { flyTestState, type FlyCodePanelProps } from "./FlyCodePanel";
-import type { CoworkerClient, FlyPatchProposal, FlyRepositoryTest, FlyWorkspaceManifest } from "./client";
+import type { CoworkerClient, FlyCodeStatus, FlyPatchProposal, FlyRepositoryTest, FlyWorkspaceManifest } from "./client";
 
 const projectId = "00000000-0000-4000-8000-000000000001";
 const sessionId = "00000000-0000-4000-8000-000000000004";
@@ -32,7 +32,7 @@ const testRun: FlyRepositoryTest = {
 function fixture() {
   const calls = { approvals: [] as string[], applies: [] as string[], generations: [] as string[], repairs: [] as string[], tests: [] as string[] };
   const client = {
-    flyCodeStatus: async () => ({ generation_enabled: true, repository_execution_enabled: true, automated_repair_enabled: true,
+    flyCodeStatus: async (): Promise<FlyCodeStatus> => ({ generation_enabled: true, repository_execution_enabled: true, automated_repair_enabled: true,
       github_write_enabled: false, max_workspace_files: 12, max_workspace_bytes: 524288, max_patch_files: 8, supported_test_profiles: ["python_unittest"] }),
     flyWorkspace: async (_id?: string, _signal?: AbortSignal) => structuredClone(manifest),
     flyPatchProposals: async () => [structuredClone(proposal)],
@@ -96,6 +96,76 @@ test("Fly shows every exact server diff and separates review from private applic
     await click(tree, "Apply to Fly workspace");
     assert.deepEqual(data.calls.applies, [proposal.review_sha256]);
     assert.equal(data.applied[0].revision, 2);
+  });
+});
+
+test("Fly preserves compatible patch workflows against a pre-repository-tests API", async () => {
+  let testListReads = 0;
+  await mounted(async (tree, data) => {
+    assert.equal(testListReads, 0, "the stale API must not receive its missing test-list route");
+    assert.equal(button(tree.root, "Sync workspace").props.disabled, false);
+    await click(tree, "Review proposal");
+    assert.ok(text(tree).includes(proposal.review_sha256));
+    assert.equal(button(tree.root, "Run repository tests").props.disabled, true);
+    assert.ok(text(tree).includes("Repository tests are unavailable"));
+    assert.deepEqual(data.calls.tests, []);
+    assert.deepEqual(data.calls.repairs, []);
+  }, data => {
+    const matchingStatus = data.client.flyCodeStatus;
+    data.client.flyCodeStatus = async () => {
+      // The deployed legacy API advertises flags but lacks the profile list
+      // and all five scoped repository-test routes.
+      const { supported_test_profiles: _missing, ...legacy } = await matchingStatus();
+      return legacy;
+    };
+    data.client.flyRepositoryTests = async () => {
+      testListReads++;
+      throw new Error("Legacy backend has no repository test list");
+    };
+  });
+});
+
+test("Fly reads existing test history when the API advertises test routes but execution is disabled", async () => {
+  let testListReads = 0;
+  await mounted(async (tree) => {
+    assert.equal(testListReads, 1);
+    assert.ok(text(tree).includes(testRun.fly_manifest_sha256));
+    assert.equal(button(tree.root, "Run repository tests").props.disabled, true);
+    await click(tree, "Review proposal");
+    assert.ok(text(tree).includes(proposal.review_sha256));
+  }, data => {
+    const matchingStatus = data.client.flyCodeStatus;
+    data.client.flyCodeStatus = async () => ({ ...await matchingStatus(), repository_execution_enabled: false });
+    data.client.flyRepositoryTests = async () => {
+      testListReads++;
+      return { items: [structuredClone(testRun)] };
+    };
+  });
+});
+
+test("Fly prevents a captured cancellation after refreshing against an older API", async () => {
+  let cancelled = 0;
+  let testListReads = 0;
+  await mounted(async (tree, data) => {
+    const cancel = button(tree.root, "Cancel tests").props.onClick;
+    const status = await data.client.flyCodeStatus();
+    const { supported_test_profiles: _missing, ...legacy } = status;
+    data.client.flyCodeStatus = async () => legacy;
+    await click(tree, "Refresh status");
+    assert.equal(testListReads, 1);
+    assert.equal(button(tree.root, "Run repository tests").props.disabled, true);
+    assert.ok(!text(tree).includes("Cancel tests"));
+    await act(async () => { await cancel(); });
+    assert.equal(cancelled, 0);
+  }, data => {
+    data.client.flyRepositoryTests = async () => {
+      testListReads++;
+      return { items: [{ ...structuredClone(testRun), state: "running" }] };
+    };
+    data.client.cancelFlyRepositoryTest = async () => {
+      cancelled++;
+      return { ...structuredClone(testRun), state: "cancelled" };
+    };
   });
 });
 
