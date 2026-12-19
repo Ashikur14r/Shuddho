@@ -12,7 +12,7 @@ D02.T01 hosted task's acceptance state.
 ## Run locally
 
 Start a **disposable local PostgreSQL service** whose test administrator
-can create and drop temporary databases. Do not point
+can create and drop temporary databases and temporary login roles. Do not point
 `SHUDDHO_TEST_POSTGRES_URL` at Supabase or any customer database. The test harness refuses non-loopback
 hosts, non-PostgreSQL drivers and initial database names not ending in
 `_test` **before it opens a connection**; do not tunnel a managed database
@@ -51,8 +51,16 @@ must prove all of the following before the test passes:
    and fails the current-release readiness check as expected.
 6. Re-upgrading reaches the identical head revision and table inventory.
 
-The PostgreSQL compatibility CI job runs both parametrized cases on each major,
-checks the actual server major before DDL, and rejects skipped
+The PostgreSQL compatibility CI job also upgrades a separate empty database
+directly to head using a temporary non-superuser migration login. A distinct
+temporary runtime login can check the migration revision and read, insert,
+update and delete synthetic application data, but cannot create or alter
+private tables or modify the migration ledger. Readiness on the empty database
+must fail without creating the private schema. The database and its unique
+temporary roles are removed after the test.
+
+The job runs these cases on each major, checks the actual server major before
+DDL, and rejects skipped
 qualification using a required-module JUnit gate. A test failure is a real
 migration-rehearsal failure, not evidence of staging DDL or a deployment.
 
