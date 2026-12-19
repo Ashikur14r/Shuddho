@@ -362,3 +362,52 @@ def test_hosted_preflight_cli_receipt_contains_presence_only(monkeypatch, tmp_pa
     assert json.loads(capsys.readouterr().out) == payload
     assert "synthetic-hosted" not in receipt.read_text()
     assert "fixture-secret" not in receipt.read_text()
+
+
+@pytest.mark.parametrize("valid", [True, False], ids=["passed", "blocked"])
+def test_preflight_cli_never_overwrites_existing_receipt(monkeypatch, tmp_path, capsys, valid):
+    import json
+    import sys
+
+    env = valid_env()
+    if not valid:
+        env["RENDER_API_KEY"] = ""
+    monkeypatch.setattr(preflight.os, "environ", env)
+    output = tmp_path / "preflight.json"
+    original = b'{"status": "prior evidence"}\n'
+    output.write_bytes(original)
+    monkeypatch.setattr(sys, "argv", ["preflight", "--output", str(output)])
+
+    with pytest.raises(SystemExit) as error:
+        preflight.main()
+
+    assert error.value.code == 1
+    assert output.read_bytes() == original
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "blocked_external"
+    assert "overwrite" in report["error"].lower()
+
+
+@pytest.mark.parametrize("valid", [True, False], ids=["passed", "blocked"])
+def test_preflight_cli_creates_private_receipt(monkeypatch, tmp_path, capsys, valid):
+    import json
+    import os
+    import stat
+    import sys
+
+    env = valid_env()
+    if not valid:
+        env["RENDER_API_KEY"] = ""
+    monkeypatch.setattr(preflight.os, "environ", env)
+    output = tmp_path / "preflight.json"
+    monkeypatch.setattr(sys, "argv", ["preflight", "--output", str(output)])
+    if valid:
+        preflight.main()
+    else:
+        with pytest.raises(SystemExit) as error:
+            preflight.main()
+        assert error.value.code == 1
+
+    assert json.loads(output.read_text()) == json.loads(capsys.readouterr().out)
+    if os.name == "posix":
+        assert stat.S_IMODE(output.stat().st_mode) == 0o600

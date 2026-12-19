@@ -7,6 +7,12 @@ import re
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
+if __package__:
+    from .staging_release_evidence import StagingReleaseEvidenceError, write_private_json
+else:
+    # The PA-10 workflow also invokes this file directly.
+    from staging_release_evidence import StagingReleaseEvidenceError, write_private_json
+
 EXPECTED_BUCKET = "shuddho-coworker-staging"
 EXPECTED_REGION = "us-west-1"
 EXPECTED_TASK_QUEUE = "shuddho-documents-v1"
@@ -279,22 +285,24 @@ def main() -> None:
         "--credential-scope", choices=("actions", "hosted"), default="actions",
         help="Check PA-10 operator aliases (default) or actual hosted runtime environment names.",
     )
-    parser.add_argument("--output", type=Path)
+    parser.add_argument("--output", type=Path, help="Create a new private receipt; never overwrite evidence.")
     args = parser.parse_args()
 
     try:
         result = validate(dict(os.environ), credential_scope=args.credential_scope)
     except PreflightFailure as error:
-        payload = {"status": "blocked_external", "credential_scope": args.credential_scope, "error": str(error)}
-        print(json.dumps(payload, indent=2))
-        if args.output:
-            args.output.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-        raise SystemExit(1) from None
+        result = {"status": "blocked_external", "credential_scope": args.credential_scope, "error": str(error)}
 
-    rendered = json.dumps(result, indent=2)
-    print(rendered)
     if args.output:
-        args.output.write_text(rendered + "\n", encoding="utf-8")
+        try:
+            write_private_json(args.output, result)
+        except StagingReleaseEvidenceError as error:
+            # A failed publication must not look like a successful preflight
+            # or replace any previously retained evidence.
+            result = {"status": "blocked_external", "credential_scope": args.credential_scope, "error": str(error)}
+    print(json.dumps(result, indent=2))
+    if result["status"] != "passed":
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
