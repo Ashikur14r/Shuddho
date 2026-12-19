@@ -936,6 +936,57 @@ def test_uncertain_worker_in_other_queue_does_not_block_selection(container):
     assert selected["publication_version"] == "isolated-queue"
 
 
+def test_direct_worker_startup_rejects_stale_schema_before_connecting(tmp_path, monkeypatch):
+    from alembic import command
+    from services.coworker import worker as worker_module
+    from services.coworker.migrate import DatabaseReadinessError, migration_config
+
+    database = tmp_path / "stale.sqlite3"
+    settings = Settings(
+        database_url=f"sqlite:///{database}", auth_issuer=ISSUER,
+        environment="development", storage_backend="local",
+        local_storage_path=tmp_path / "objects", source_revision=REV_A,
+    )
+    command.upgrade(migration_config(settings.database_url), "0072_merge_0071_heads")
+    before = database.read_bytes()
+
+    monkeypatch.setattr(worker_module.Settings, "from_env", lambda: settings)
+    monkeypatch.setattr(
+        worker_module.Container, "create",
+        lambda *_: pytest.fail("Worker created its container before checking the schema"),
+    )
+
+    async def unexpected_connect(*args, **kwargs):
+        pytest.fail("Worker connected to Temporal with an incompatible schema")
+
+    monkeypatch.setattr(worker_module.Client, "connect", unexpected_connect)
+    with pytest.raises(DatabaseReadinessError, match="required migration revision"):
+        asyncio.run(worker_module.main())
+    assert database.read_bytes() == before, "Worker readiness must not migrate or write stale data"
+
+
+def test_direct_worker_startup_redacts_database_connection_failure(tmp_path, monkeypatch):
+    from services.coworker import migrate, worker as worker_module
+
+    settings = Settings(
+        database_url=f"sqlite:///{tmp_path / 'unused.sqlite3'}", auth_issuer=ISSUER,
+        environment="development", storage_backend="local", source_revision=REV_A,
+    )
+    monkeypatch.setattr(worker_module.Settings, "from_env", lambda: settings)
+
+    def failed_connection(_url):
+        raise RuntimeError("private fixture credential")
+
+    monkeypatch.setattr(migrate, "session_factory", failed_connection)
+    monkeypatch.setattr(
+        worker_module.Container, "create",
+        lambda *_: pytest.fail("Worker continued after the database connection failed"),
+    )
+    with pytest.raises(migrate.DatabaseReadinessError, match=r"^Coworker database readiness failed \(RuntimeError\)\.$") as captured:
+        asyncio.run(worker_module.main())
+    assert captured.value.__suppress_context__
+
+
 @pytest.mark.parametrize("outcome", ["success", "shutdown_error", "shutdown_cancelled", "dispatcher_error", "heartbeat_error"])
 def test_worker_publishes_drain_only_after_successful_temporal_shutdown(container, monkeypatch, outcome):
     from services.coworker import worker as worker_module

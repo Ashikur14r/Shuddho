@@ -9,7 +9,7 @@ import ThemeToggle from "../../web-editor/src/components/ThemeToggle";
 import { ErrorBoundary } from "../../web-editor/src/components/ErrorBoundary";
 import { CoworkerClient, isTextArtifact, type Artifact, type CoworkerTask, type ConversationRecord, type SourceDocument } from "../../web-editor/src/coworker/client";
 import { clearEditorDraft, clearEditorOperations, readEditorDraft, readEditorOperation, verifyEditorCopy, writeEditorDraft, writeEditorOperation, type EditorDraftRecord, type SavedEditorCopy } from "./persistence.mjs";
-import { editorCopyFilename, handoffEditorCopy, saveEditorCopy, type HandoffAttempt, type SaveAttempt } from "./handoff";
+import { editorCopyFilename, handoffEditorCopy, requireEditorMetadata, saveEditorCopy, type HandoffAttempt, type SaveAttempt } from "./handoff";
 
 type ArtifactItem = { artifact: Artifact; task: CoworkerTask };
 type SavedEditorRecord = SavedEditorCopy & { text: string; verified: boolean };
@@ -333,6 +333,8 @@ export default function App() {
     const generation = draftGeneration.current;
     void (async () => {
       try {
+        await requireEditorMetadata(client, "document");
+        if (!active || activeUserId.current !== userId || draftGeneration.current !== generation) return;
         const verified = await verifyEditorCopy(client, {
           documentId: pendingSavedDocument.id,
           versionId: pendingSavedDocument.versionId,
@@ -466,6 +468,8 @@ export default function App() {
     setSaveError("");
     setHandoffError("");
     try {
+      await requireEditorMetadata(client, "artifact", "Artifact opening is unavailable on this server.");
+      if (activeUserId.current !== userId || draftGeneration.current !== generation) return false;
       const detail = await client.artifact(artifactId);
       if ((hints?.conversationId && hints.conversationId !== detail.origin.conversation_id)
         || (hints?.projectId && hints.projectId !== detail.origin.project_id)) {
@@ -914,7 +918,7 @@ export default function App() {
               {client && artifacts.length > 0 && <ul className="rukh-artifact-list">
                 {artifacts.map(item => <li key={item.artifact.id}>
                   <div><strong>{item.artifact.filename}</strong><small>{item.task.instruction} · {new Date(item.artifact.created_at ?? item.task.created_at).toLocaleDateString()}</small></div>
-                  <button type="button" disabled={Boolean(busy)} onClick={() => void openArtifact(item.artifact.id)}>
+                  <button type="button" disabled={Boolean(busy)} onClick={() => isTextArtifact(item.artifact) ? void openArtifact(item.artifact.id) : void downloadArtifactFile(item)}>
                     {busy === item.artifact.id ? "Opening…" : isTextArtifact(item.artifact) ? "Open" : "Download"}
                   </button>
                 </li>)}
@@ -984,7 +988,8 @@ export default function App() {
                                     if (canOpen) void openSourceDocument(item.source);
                                     else void downloadSourceDocument(item.source);
                                   } else {
-                                    void openArtifact(item.artifactItem.artifact.id);
+                                    if (canOpen) void openArtifact(item.artifactItem.artifact.id);
+                                    else void downloadArtifactFile(item.artifactItem);
                                   }
                                 }}>{busyForItem ? "Working…" : canOpen ? "Open" : "Download"}</button>
                               <button type="button" className="rukh-document-card__icon-action" aria-label={"Download " + item.filename} title="Download"
@@ -1043,7 +1048,7 @@ export default function App() {
           <section><span>PROJECT CONTEXT</span><p>{originProjectId ? "This writing session was opened with project context." : "No project is linked to this writing session."}</p></section>
           <section><span>COWORKER CONVERSATION</span><p>{originConversationId ? "This editor was opened from a Coworker conversation." : "No Coworker conversation is linked yet."}</p><a href={coworkerReturnUrl}>Open Coworker</a></section>
           <section><span>RECENT OUTPUTS</span>
-            {artifacts.length === 0 ? <p>No generated outputs are available yet.</p> : <ul>{artifacts.slice(0, 3).map(item => <li key={item.artifact.id}><button type="button" disabled={Boolean(busy)} onClick={() => void openArtifact(item.artifact.id)}>{item.artifact.filename}</button></li>)}</ul>}
+            {artifacts.length === 0 ? <p>No generated outputs are available yet.</p> : <ul>{artifacts.slice(0, 3).map(item => <li key={item.artifact.id}><button type="button" disabled={Boolean(busy)} onClick={() => isTextArtifact(item.artifact) ? void openArtifact(item.artifact.id) : void downloadArtifactFile(item)}>{item.artifact.filename}</button></li>)}</ul>}
           </section>
           <p className="rukh-editor-context-note">Writing Assistant keeps your text in a private workspace. Save a copy or send it to AI Coworker when you are ready.</p>
         </aside>}

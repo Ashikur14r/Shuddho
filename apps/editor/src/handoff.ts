@@ -39,9 +39,23 @@ export function checkProjectSnapshot(attempt: SaveAttempt, project: ProjectDetai
   }
 }
 
+/** Route discovery never substitutes for the mandatory exact metadata read. */
+export async function requireEditorMetadata(
+  client: CoworkerClient, kind: "document" | "artifact", message?: string,
+): Promise<void> {
+  const route = kind === "document" ? "document_metadata" : "artifact_metadata";
+  const runtime = await client.runtimeManifest();
+  if (runtime.editor_route_support?.[route] !== true) {
+    throw new Error(message ?? (kind === "document"
+      ? "Saved document verification is unavailable on this server. Review the retained copy before retrying."
+      : "Artifact origin verification is unavailable on this server."));
+  }
+}
+
 /** URL/session hints only select records to verify; they never establish provenance. */
 export async function validateEditorOrigin(client: CoworkerClient, origin: EditorOrigin): Promise<ProjectDetail | null> {
   if (origin.artifactId) {
+    await requireEditorMetadata(client, "artifact");
     const detail = await client.artifact(origin.artifactId);
     if (detail.origin.conversation_id !== origin.conversationId || detail.origin.project_id !== origin.projectId) {
       throw new Error("The requested conversation or project does not match this artifact's verified origin.");
@@ -106,12 +120,21 @@ export async function saveEditorCopy(
   client: CoworkerClient,
   input: { text: string; filename: string; origin: EditorOrigin; saved?: SavedEditorCopy },
   attempt: SaveAttempt, checkpoint: Checkpoint, assertCurrent: () => void = () => {},
+  requiresHandoffMetadata = false,
 ): Promise<SavedEditorCopy> {
   assertCurrent();
+  const previous = attempt.saved ?? input.saved;
+  // A fresh independent save still uses upload and the workspace manifest;
+  // reusing a previous version or handing off requires exact metadata.
+  if (previous || requiresHandoffMetadata) {
+    await requireEditorMetadata(client, "document", requiresHandoffMetadata
+      ? "Editor handoff is unavailable on this server. You can still save a new independent workspace copy."
+      : undefined);
+    assertCurrent();
+  }
   let project = await validateEditorOrigin(client, input.origin);
   assertCurrent();
   if (project) checkProjectSnapshot(attempt, project, checkpoint);
-  const previous = attempt.saved ?? input.saved;
   const saved = previous ? await verifyEditorCopy(client, previous, input.text)
     : await persistEditorCopy(client, input.text, input.filename, attempt);
   assertCurrent();
@@ -127,7 +150,8 @@ export async function handoffEditorCopy(
   input: { text: string; filename: string; origin: EditorOrigin; saved?: SavedEditorCopy },
   attempt: HandoffAttempt, checkpoint: Checkpoint, assertCurrent: () => void = () => {},
 ): Promise<{ saved: SavedEditorCopy; conversationId: string; projectId: string | null }> {
-  const saved = await saveEditorCopy(client, input, attempt, checkpoint, assertCurrent);
+  // Discover compatibility before creating a document, conversation or link.
+  const saved = await saveEditorCopy(client, input, attempt, checkpoint, assertCurrent, true);
   assertCurrent();
   if (!attempt.conversationId) {
     if (input.origin.conversationId) attempt.conversationId = input.origin.conversationId;

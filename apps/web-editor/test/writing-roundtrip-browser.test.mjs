@@ -82,6 +82,7 @@ async function fixture(options = {}) {
     }
     const docMatch = path.match(/^\/api\/v1\/documents\/([^/]+)(\/content)?$/);
     if (docMatch) {
+      if (options.staleMetadata && method === "GET" && !docMatch[2]) return denied("Not Found");
       const record = state.documents.get(docMatch[1]);
       if (!record || record.deleted || record.expired) return denied();
       if (docMatch[2] && method === "PUT") {
@@ -143,7 +144,7 @@ async function fixture(options = {}) {
     }
     if (path === `/api/v1/artifacts/${artifactId}`) {
       state.metadataReads++;
-      if (options.artifactUnavailable) return denied();
+      if (options.artifactUnavailable || options.staleMetadata) return denied();
       return json({ artifact: { id: artifactId, filename: "old-draft.txt", content_type: "text/plain", byte_size: Buffer.byteLength(state.artifactText), sha256: digest(state.artifactText), created_at: "2020-01-01T00:00:00Z" },
         task_id: randomUUID(), origin: { conversation_id: chatId, project_id: projectId } });
     }
@@ -151,7 +152,13 @@ async function fixture(options = {}) {
     if (path === `/api/v1/artifacts/${artifactId}/content`) return route.fulfill({ status: 200, contentType: "text/plain", body: state.artifactText });
     if (path === "/api/v1/me") return json({ account_id: userId, workspace_name: "Private workspace", preferences: {}, usage: { tasks_today: 0 }, limits: { daily_tasks: 20, upload_bytes: 8388608 } });
     if (path === "/api/v1/skills") return json({ skills: [], upload_formats: ["txt"] });
-    if (path === "/api/v1/runtime-manifest") return json({ capabilities: { conversation_replies: false, grounded_conversation_replies: false, projects: true } });
+    if (path === "/api/v1/runtime-manifest") {
+      const requested = new URL(request.url()).searchParams.get("editor_route_support") === "true";
+      return json({
+        capabilities: { conversation_replies: false, grounded_conversation_replies: false, projects: true },
+        ...(requested && !options.staleMetadata ? { editor_route_support: { document_metadata: true, artifact_metadata: true } } : {}),
+      });
+    }
     if (path === "/api/v1/memory") return json({ enabled: false, facts: [] });
     if (path.startsWith("/health")) return json({ ok: true });
     if (path === "/api/check") return json({ suggestions: [], correctedText: request.postDataJSON().text ?? "", warnings: [] });
@@ -183,6 +190,25 @@ test("project-only Writing handoff links its new conversation and exact saved co
     assert.equal(f.state.messages.get(conversationId)[0].selected_sources[0].resource_id, saved.version_id);
     await f.page.getByRole("region", { name: "Project context" }).waitFor();
     assert.equal(await f.page.getByText("This conversation is not linked to the selected project.", { exact: true }).count(), 0);
+    assert.deepEqual(f.errors, []);
+  } finally { await f.close(); }
+});
+
+test("stale metadata route rejects Writing handoff before mutations but preserves independent saving", async () => {
+  const f = await fixture({ staleMetadata: true });
+  try {
+    await draft(f.page);
+    await send(f.page);
+    await f.page.getByText(/Editor handoff is unavailable on this server/).waitFor();
+    assert.equal(f.state.uploads, 0);
+    assert.equal(f.state.creates, 0);
+    assert.equal(f.state.project.resources.length, 0);
+    assert.equal(f.state.messages.size, 0);
+    assert.equal(new URL(f.page.url()).pathname, "/writing");
+    await f.page.getByRole("button", { name: "Save editor copy to workspace", exact: true }).click();
+    await f.page.getByText("Saved to workspace", { exact: true }).waitFor();
+    assert.equal(f.state.uploads, 1);
+    assert.equal(f.state.creates, 0);
     assert.deepEqual(f.errors, []);
   } finally { await f.close(); }
 });

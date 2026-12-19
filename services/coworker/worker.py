@@ -16,6 +16,7 @@ from .config import Settings
 from .container import Container
 from .drafting import DraftFailure
 from .errors import CoworkerError
+from .migrate import DatabaseReadinessError, check as check_database_revision
 from .repository import TERMINAL
 from .models import utcnow
 from .agent_planning_model import PlannerFailure
@@ -524,6 +525,16 @@ async def main():
     settings = Settings.from_env()
     if settings.environment != "development" and not settings.source_revision:
         raise RuntimeError("A deployment-attested source revision is required outside development.")
+    # Deploy-time checks do not cover direct launch, restart, or external workers.
+    # Verify the actual schema before constructing clients or polling Temporal.
+    try:
+        await asyncio.to_thread(check_database_revision, settings.database_url)
+    except DatabaseReadinessError:
+        raise
+    except Exception as error:
+        raise DatabaseReadinessError(
+            f"Coworker database readiness failed ({type(error).__name__})."
+        ) from None
     container = Container.create(settings)
     try:
         client = await Client.connect(settings.temporal_address, namespace=settings.temporal_namespace,
