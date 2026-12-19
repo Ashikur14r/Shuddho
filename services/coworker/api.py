@@ -1386,18 +1386,21 @@ def runtime_manifest(
             403,
         )
     response.headers["Cache-Control"] = "no-store"
-    payload = runtime_manifest_payload(settings, services.repository.reviewed_skill_runtime_manifest())
-    if editor_route_support:
-        # Opt-in API route availability is distinct from configured authority.
-        # Preserve the default v2 contract and frozen API/worker v3 identity.
-        # Older APIs ignore the query; newer editors fail closed if omitted.
-        payload["editor_route_support"] = {
+    reviewed_skills = services.repository.reviewed_skill_runtime_manifest()
+    if not editor_route_support:
+        return runtime_manifest_payload(settings, reviewed_skills)
+    # Opt-in API route availability is distinct from configured authority.
+    # Keep the canonical v2 response and frozen API/worker v3 identity intact.
+    # Older APIs ignore the query; newer editors fail closed if omitted.
+    return {
+        **runtime_manifest_payload(settings, reviewed_skills),
+        "editor_route_support": {
             "conversation_task_briefs": True,  # reviewed propose + preview
             "weekly_briefing_create": True,  # atomic goal + schedule admission
             "document_metadata": True,
             "artifact_metadata": True,
-        }
-    return payload
+        },
+    }
 
 
 @router.get("/runtime-manifest/v3")

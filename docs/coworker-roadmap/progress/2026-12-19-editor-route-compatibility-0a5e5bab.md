@@ -28,3 +28,9 @@
 - Browser verification: matching and stale HTTP fixtures checked in. Local Chromium wrapper failed to launch (missing /usr/lib/chromium/chromium); browser qualification is pending CI with its installed browser.
 - Residual risk: old deployments omit additive markers, so an otherwise usable new-editor operation is conservatively unavailable until the matching API is deployed; a deployment can still change between a preflight and subsequent request. Existing authorization, idempotency and version rechecks remain necessary.
 - Next action: independent review, commit the tested patch, draft PR and exact-head CI. Verify candidate staging API and editor together under existing operator authorization.
+
+### Exact-head CI correction — 19 December 2026
+
+- On PR #1126 head `73b0216c91544973292a7c49bb4d263e7493fed4`, [run 50496988775](https://github.com/rumman52/Shuddho/actions/runs/50496988775) failed the same existing `test_api_manifest_source_exact_43_plus_one_derived_ui_field` in core Python and mandatory Day 10. No other failure was observed; PostgreSQL, frontend and real Chromium browser jobs passed.
+- Root cause: the opt-in endpoint returned a locally assigned payload for both paths, breaking the canonical source guard requiring the default handler to return the shared projection directly. Restore that exact default return; build only the opt-in response by spreading the same projection. Both paths compute reviewed skills and the projection once. No test, CI workflow, route, authentication, feature flag or schema change.
+- Reproduced the original failure locally. After correction 147 release/manifest/build-identity tests passed, and all 812 tests in the mandatory Day 10 suite passed with zero skips/failures/errors (all four module gates). Independent reviewer confirmed the minimal correction. Update the same PR; final exact-head CI remains required.
