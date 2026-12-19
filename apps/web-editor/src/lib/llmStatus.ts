@@ -67,6 +67,9 @@ export function mergeLlmJobIntoAnalysis(
     llm_provider: job.llm_provider ?? job.provider ?? current.llm_provider,
     llm_model: job.llm_model ?? job.model ?? current.llm_model,
     llm_response_mode: job.llm_response_mode ?? current.llm_response_mode,
+    llm_prompt_id: job.llm_prompt_id ?? current.llm_prompt_id,
+    llm_prompt_version: job.llm_prompt_version ?? current.llm_prompt_version,
+    llm_prompt_sha256: job.llm_prompt_sha256 ?? current.llm_prompt_sha256,
     diagnostics: job.diagnostics ?? current.diagnostics,
     llm: job.llm ?? current.llm,
   };

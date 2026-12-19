@@ -699,6 +699,9 @@ class CanonicalCheckResponse(BaseModel):
     llm_provider: str | None = None
     llm_model: str | None = None
     llm_response_mode: str | None = None
+    llm_prompt_id: str | None = None
+    llm_prompt_version: str | None = None
+    llm_prompt_sha256: str | None = None
     llm: dict[str, Any] | None = None
     local_suggestion_count: int = Field(default=0, ge=0)
     ai_suggestion_count: int = Field(default=0, ge=0)

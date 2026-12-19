@@ -72,6 +72,7 @@ markers = ["coworker_integration: requires a PostgreSQL or Temporal test service
 
 [tool.setuptools.package-data]
 "services.coworker" = ["migrations/script.py.mako"]
+"services.prompt_library" = ["evals/*.json"]
 
 [tool.uv]
 default-groups = ["dev"]

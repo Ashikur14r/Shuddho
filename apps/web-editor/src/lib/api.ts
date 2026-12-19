@@ -118,6 +118,9 @@ export type GatewayCheckResponse = {
   llm_model?: string;
   llm_status?: string;
   llm_response_mode?: string;
+  llm_prompt_id?: string | null;
+  llm_prompt_version?: string | null;
+  llm_prompt_sha256?: string | null;
   ai_raw_suggestion_count?: number;
   ai_valid_suggestion_count?: number;
   ai_rejected_suggestion_count?: number;
@@ -147,6 +150,9 @@ export type AiCheckApiResponse = {
   called?: boolean;
   llm_enabled?: boolean;
   llm_status?: string;
+  llm_prompt_id?: string | null;
+  llm_prompt_version?: string | null;
+  llm_prompt_sha256?: string | null;
 };
 type AnalyzeOptions = Pick<
   AnalyzeGatewayOptions,
@@ -720,6 +726,9 @@ export function gatewayCheckToAnalyzeResponse(
     llm_provider: response.llm_provider,
     llm_model: response.llm_model,
     llm_response_mode: response.llm_response_mode,
+    llm_prompt_id: response.llm_prompt_id,
+    llm_prompt_version: response.llm_prompt_version,
+    llm_prompt_sha256: response.llm_prompt_sha256,
     usage: response.usage,
     provider_attempts: response.provider_attempts,
     local_suggestion_count: response.local_suggestion_count,

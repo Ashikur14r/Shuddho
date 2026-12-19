@@ -79,7 +79,7 @@ test("App source keeps auto AI review off by default and deep review AI-enabled"
   );
   assert.match(source, /enqueueAnalysis\(nextText, includeLLM, false\)/);
   assert.match(source, /enqueueAnalysis\(text, true, true\)/);
-  assert.match(source, /includeLLM,\n\s*asyncLLM: false,/);
+  assert.match(source, /includeLLM,\r?\n\s*asyncLLM: false,/);
   assert.match(source, /llmMode: includeLLM \? "review_candidates" : "none"/);
   assert.match(source, /mode: includeLLM \? "smart" : "fast"/);
 });

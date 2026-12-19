@@ -35,6 +35,8 @@ from services.rules.shuddho_rules.engine import RuleEngine
 from services.spell.shuddho_spell.engine import SpellEngine
 from services.suggestion_manager.shuddho_suggestion_manager.manager import SuggestionManager
 from services.api.shuddho_api.adapters import analyze_to_check_response
+from services.api.shuddho_api.ai_review_schema import PROMPT_SCHEMA_VERSION, ai_review_prompt_metadata
+from services.prompt_library import PROMPT_LIBRARY_VERSION
 from services.api.shuddho_api.llm_gemma import DEFAULT_GEMMA_MODEL, run_gemma_check
 from services.api.shuddho_api.llm_deepseek import DEEPSEEK_ENDPOINT, max_output_tokens as deepseek_max_output_tokens, run_deepseek_check
 from services.api.shuddho_api.llm_candidates import build_llm_candidates, split_bangla_sentences
@@ -137,6 +139,9 @@ class AiCheckResponse(BaseModel):
     status: str = "skipped"
     response_mode: str = "none"
     http_status: int | None = None
+    llm_prompt_id: str | None = None
+    llm_prompt_version: str | None = None
+    llm_prompt_sha256: str | None = None
     usage: dict[str, Any] = Field(default_factory=dict)
     timings: dict[str, Any] = Field(default_factory=dict)
     provider_attempts: list[dict[str, Any]] = Field(default_factory=list)
@@ -423,10 +428,15 @@ def version() -> dict[str, str]:
         or "unknown"
     )
     build_time = os.environ.get("BUILD_TIME") or STARTUP_TIMESTAMP.isoformat()
+    prompt_metadata = ai_review_prompt_metadata()
     return {
         "commit": commit,
         "build_time": build_time,
         "llm_pipeline_version": "validation-fix-v1",
+        "prompt_library_version": PROMPT_LIBRARY_VERSION,
+        "llm_prompt_id": str(prompt_metadata["id"]),
+        "llm_prompt_version": str(prompt_metadata["version"]),
+        "llm_prompt_sha256": str(prompt_metadata["sha256"]),
     }
 
 
@@ -553,6 +563,8 @@ def check_canonical(payload: ApiCheckRequest) -> CanonicalCheckResponse:
     rejected_count = 0
     raw_ai_count = 0
     ai_empty_reason: str | None = None
+    prompt_metadata = ai_review_prompt_metadata()
+    prompt_fields = _ai_review_prompt_fields()
 
     llm_block: dict[str, Any] = {
         "requested": llm_requested,
@@ -561,6 +573,7 @@ def check_canonical(payload: ApiCheckRequest) -> CanonicalCheckResponse:
         "status": "skipped",
         "provider": config.provider,
         "model": config.model,
+        "prompt": prompt_metadata,
         "job_id": None,
         "warnings": list(config.warnings),
         "error": None,
@@ -637,6 +650,7 @@ def check_canonical(payload: ApiCheckRequest) -> CanonicalCheckResponse:
     response_payload["llm_status"] = ai.status if not (async_llm and job_id) else "queued"
     response_payload["llm_provider"] = ai.provider
     response_payload["llm_response_mode"] = ai.response_mode or llm_mode
+    response_payload.update(prompt_fields)
     response_payload["usage"] = ai.usage
     response_payload["provider_attempts"] = ai.provider_attempts
     response_payload["rejected_ai_suggestion_count"] = rejected_count
@@ -660,6 +674,7 @@ def check_canonical(payload: ApiCheckRequest) -> CanonicalCheckResponse:
         "status": response_payload["llm_status"],
         "provider": ai.provider,
         "model": ai.model,
+        "prompt": prompt_metadata,
         "warnings": all_warnings if ai.status not in {"completed", "completed_empty"} else ai.warnings,
         "rejection_warnings": [warning for warning in all_warnings if warning.startswith("ai_suggestion") or warning == "ai_suggestions_rejected"],
         "called": ai.called,
@@ -691,6 +706,7 @@ def check_canonical(payload: ApiCheckRequest) -> CanonicalCheckResponse:
         "llmConfigured": config.configured,
         "llmProvider": config.provider,
         "llmModel": config.model,
+        "prompt": prompt_metadata,
         "ai_raw_suggestion_count": raw_ai_count,
         "ai_valid_suggestion_count": len(validated_ai),
         "ai_rejected_suggestion_count": rejected_count,
@@ -702,6 +718,7 @@ def check_canonical(payload: ApiCheckRequest) -> CanonicalCheckResponse:
             "status": response_payload["llm_status"],
             "provider": ai.provider,
             "model": ai.model,
+            "prompt": prompt_metadata,
             "called": ai.called,
             "configured": ai.configured,
             "parsed": ai.parsed,
@@ -816,6 +833,8 @@ def llm_debug() -> dict:
         "model": config.model,
         "status": debug_status,
         "warnings": [*config.warnings, *response_mode.warnings],
+        "prompt_library_version": PROMPT_LIBRARY_VERSION,
+        "prompt": ai_review_prompt_metadata(),
         "dependencies": _dependency_diagnostics(config),
         "api_key_present": bool(config.api_key),
         "has_api_key": bool(config.api_key),
@@ -1026,6 +1045,8 @@ def _llm_safe_status() -> dict[str, Any]:
         "max_candidates": int(os.environ.get("SHUDDHO_LLM_MAX_CANDIDATES", "8")),
         "max_candidate_chars": int(os.environ.get("SHUDDHO_LLM_MAX_CANDIDATE_CHARS", "2200")),
         "max_ai_text_chars": int(os.environ.get("SHUDDHO_MAX_AI_TEXT_CHARS", "5000")),
+        "prompt_library_version": PROMPT_LIBRARY_VERSION,
+        "prompt": ai_review_prompt_metadata(),
     }
 
 
@@ -1281,6 +1302,7 @@ def _canonical_llm_job_payload(
     warn = _dedupe_strings(warnings or [])
     safe_timings = _safe_timings(timings or {})
     attempts = provider_attempts or []
+    prompt_metadata = ai_review_prompt_metadata()
     payload = {
         "job_id": job_id,
         "status": normalized_status,
@@ -1291,6 +1313,9 @@ def _canonical_llm_job_payload(
         "llm_provider": provider,
         "llm_model": model,
         "llm_response_mode": response_mode,
+        "llm_prompt_id": str(prompt_metadata["id"]),
+        "llm_prompt_version": str(prompt_metadata["version"]),
+        "llm_prompt_sha256": str(prompt_metadata["sha256"]),
         "provider": provider,
         "model": model,
         "suggestions": suggestions,
@@ -1312,6 +1337,7 @@ def _canonical_llm_job_payload(
         "requested": True, "attempted": attempted, "used": used, "called": called,
         "configured": configured, "parsed": parsed, "status": normalized_status,
         "provider": provider, "model": model, "response_mode": response_mode,
+        "prompt": prompt_metadata,
         "http_status": http_status, "job_id": job_id, "warnings": warn,
         "provider_attempts": attempts, "ai_raw_suggestion_count": ai_raw_suggestion_count,
         "ai_valid_suggestion_count": ai_valid_suggestion_count,
@@ -1343,7 +1369,7 @@ def _run_ai_check(
     timeout_seconds: float | None = None,
 ) -> AiCheckResponse:
     config = resolve_llm_config(os.environ)
-    base = {"provider": config.provider, "model": config.model, "llm_enabled": config.enabled, "configured": config.configured, "warnings": list(config.warnings), "status": config.status if config.status != "completed" else "attempted"}
+    base = {"provider": config.provider, "model": config.model, "llm_enabled": config.enabled, "configured": config.configured, "warnings": list(config.warnings), "status": config.status if config.status != "completed" else "attempted", **_ai_review_prompt_fields()}
     if not config.enabled:
         return AiCheckResponse(**{**base, "status": config.status if config.status != "completed" else "disabled", "warnings": _dedupe_strings([*config.warnings, "llm_disabled"] if not config.warnings else config.warnings)})
     if not text.strip():
@@ -1370,7 +1396,8 @@ def _run_ai_check(
             llm_provider_cache[cache_key] = {"kind": "provider_result", "created_at": time.time(), "result": result, "provider": result.get("provider"), "model": result.get("model")}
     warnings = _dedupe_strings([*config.warnings, *truncation_warnings, *(result.get("warnings") or [])])
     logger.info("ai_check_complete request_id=%s provider=%s model=%s status=%s http_status=%s text_length=%s sent_length=%s llm_ms=%s warnings=%s", request_id, result.get("provider") or config.provider, result.get("model") or config.model, result.get("status"), result.get("http_status"), len(text), len(ai_text), (result.get("timings") or {}).get("llm_ms"), len(warnings))
-    return AiCheckResponse(suggestions=result.get("suggestions", []) or [], correctedText=result.get("correctedText"), documentAssessment=result.get("documentAssessment") or {}, warnings=warnings, provider=result.get("provider") or config.provider, model=result.get("model") or config.model, llm_enabled=config.enabled, configured=bool(result.get("configured", config.configured)), called=bool(result.get("called")), parsed=bool(result.get("parsed")), status=str(result.get("status") or "failed"), response_mode=str(result.get("response_mode") or "none"), http_status=result.get("http_status"), usage=result.get("usage") or {}, timings=_safe_timings(result.get("timings")), provider_attempts=result.get("provider_attempts") or [], diagnostics=result.get("diagnostics") or {}, ai_raw_suggestion_count=int(result.get("ai_raw_suggestion_count") or 0), ai_valid_suggestion_count=int(result.get("ai_valid_suggestion_count") or len(result.get("suggestions") or [])), ai_rejected_suggestion_count=int(result.get("ai_rejected_suggestion_count") or result.get("rejected_ai_suggestion_count") or 0), rejected_ai_suggestion_count=int(result.get("rejected_ai_suggestion_count") or result.get("ai_rejected_suggestion_count") or 0), ai_empty_reason=result.get("ai_empty_reason"))
+    response = AiCheckResponse(suggestions=result.get("suggestions", []) or [], correctedText=result.get("correctedText"), documentAssessment=result.get("documentAssessment") or {}, warnings=warnings, provider=result.get("provider") or config.provider, model=result.get("model") or config.model, llm_enabled=config.enabled, configured=bool(result.get("configured", config.configured)), called=bool(result.get("called")), parsed=bool(result.get("parsed")), status=str(result.get("status") or "failed"), response_mode=str(result.get("response_mode") or "none"), http_status=result.get("http_status"), usage=result.get("usage") or {}, timings=_safe_timings(result.get("timings")), provider_attempts=result.get("provider_attempts") or [], diagnostics=result.get("diagnostics") or {}, ai_raw_suggestion_count=int(result.get("ai_raw_suggestion_count") or 0), ai_valid_suggestion_count=int(result.get("ai_valid_suggestion_count") or len(result.get("suggestions") or [])), ai_rejected_suggestion_count=int(result.get("ai_rejected_suggestion_count") or result.get("rejected_ai_suggestion_count") or 0), rejected_ai_suggestion_count=int(result.get("rejected_ai_suggestion_count") or result.get("ai_rejected_suggestion_count") or 0), ai_empty_reason=result.get("ai_empty_reason"), **_ai_review_prompt_fields())
+    return response
 
 
 def _now_iso() -> str:
@@ -1413,7 +1440,7 @@ def _create_llm_review_job(text: str, language: str, local_suggestions: list[dic
         if existing and str(existing.get("status")) not in LLM_TERMINAL_STATUSES:
             reused = dict(existing)
             reused["reused_job"] = True
-            return {k: reused[k] for k in ("job_id", "status", "llm_status", "llm_requested", "llm_attempted", "llm_used", "llm_provider", "llm_model", "llm_response_mode", "suggestions", "local_suggestion_count", "ai_suggestion_count", "ai_raw_suggestion_count", "ai_valid_suggestion_count", "ai_rejected_suggestion_count", "rejected_ai_suggestion_count", "ai_empty_reason", "correctedText", "documentAssessment", "warnings", "usage", "timings", "provider_attempts", "llm") } | {"estimated_seconds": 3, "candidate_count": reused.get("candidate_count", 0), "reused_job": True}
+            return {k: reused[k] for k in ("job_id", "status", "llm_status", "llm_requested", "llm_attempted", "llm_used", "llm_provider", "llm_model", "llm_response_mode", "llm_prompt_id", "llm_prompt_version", "llm_prompt_sha256", "suggestions", "local_suggestion_count", "ai_suggestion_count", "ai_raw_suggestion_count", "ai_valid_suggestion_count", "ai_rejected_suggestion_count", "rejected_ai_suggestion_count", "ai_empty_reason", "correctedText", "documentAssessment", "warnings", "usage", "timings", "provider_attempts", "llm") } | {"estimated_seconds": 3, "candidate_count": reused.get("candidate_count", 0), "reused_job": True}
     job_id = f"llm_{uuid.uuid4().hex[:12]}"
     candidates = build_llm_candidates(
         text,
@@ -1442,7 +1469,7 @@ def _create_llm_review_job(text: str, language: str, local_suggestions: list[dic
         llm_active_job_keys[active_key] = job_id
     future = llm_executor.submit(_run_llm_job, job_id, text, candidates, local_suggestions, request_id)
     future.add_done_callback(lambda fut, jid=job_id, rid=request_id: _llm_job_done_callback(jid, rid, fut))
-    return {k: job[k] for k in ("job_id", "status", "llm_status", "llm_requested", "llm_attempted", "llm_used", "llm_provider", "llm_model", "llm_response_mode", "suggestions", "local_suggestion_count", "ai_suggestion_count", "ai_raw_suggestion_count", "ai_valid_suggestion_count", "ai_rejected_suggestion_count", "rejected_ai_suggestion_count", "ai_empty_reason", "correctedText", "documentAssessment", "warnings", "usage", "timings", "provider_attempts", "llm") } | {"estimated_seconds": 3, "candidate_count": len(candidates)}
+    return {k: job[k] for k in ("job_id", "status", "llm_status", "llm_requested", "llm_attempted", "llm_used", "llm_provider", "llm_model", "llm_response_mode", "llm_prompt_id", "llm_prompt_version", "llm_prompt_sha256", "suggestions", "local_suggestion_count", "ai_suggestion_count", "ai_raw_suggestion_count", "ai_valid_suggestion_count", "ai_rejected_suggestion_count", "rejected_ai_suggestion_count", "ai_empty_reason", "correctedText", "documentAssessment", "warnings", "usage", "timings", "provider_attempts", "llm") } | {"estimated_seconds": 3, "candidate_count": len(candidates)}
 
 
 
@@ -1558,16 +1585,25 @@ def _run_llm_job_impl(job_id: str, text: str, candidates: list[dict], local_sugg
     payload["created_at"] = time.time()
     _update_llm_job(job_id, payload)
 
+def _prompt_cache_token() -> dict[str, str]:
+    metadata = ai_review_prompt_metadata()
+    return {
+        "library_version": PROMPT_LIBRARY_VERSION,
+        "id": str(metadata["id"]),
+        "version": str(metadata["version"]),
+        "sha256": str(metadata["sha256"]),
+        "assembled_sha256": str(metadata["assembled_sha256"]),
+    }
+
+
 def _active_job_key(text: str, local_suggestions: list[dict], provider: str, model: str, fallback_provider: str | None, fallback_model: str, mode: str) -> str:
-    from services.api.shuddho_api.ai_review_schema import PROMPT_SCHEMA_VERSION
     normalized = " ".join(text.split())
-    blob = json.dumps({"text": normalized, "provider": provider, "model": model, "fallback_provider": fallback_provider, "fallback_model": fallback_model, "mode": mode, "local": local_suggestions, "schema": PROMPT_SCHEMA_VERSION}, sort_keys=True, ensure_ascii=False)
+    blob = json.dumps({"text": normalized, "provider": provider, "model": model, "fallback_provider": fallback_provider, "fallback_model": fallback_model, "mode": mode, "local": local_suggestions, "schema": PROMPT_SCHEMA_VERSION, "prompt": _prompt_cache_token()}, sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 def _cache_key(text: str, local_suggestions: list[dict], candidates: list[dict], provider: str, model: str, fallback_provider: str | None = None, fallback_model: str = "") -> str:
-    from services.api.shuddho_api.ai_review_schema import PROMPT_SCHEMA_VERSION
     normalized = " ".join(text.split())
-    blob = normalized + json.dumps(local_suggestions, sort_keys=True, ensure_ascii=False) + json.dumps(candidates, sort_keys=True, ensure_ascii=False) + provider + model + str(fallback_provider or "") + fallback_model + PROMPT_SCHEMA_VERSION + "v2"
+    blob = normalized + json.dumps(local_suggestions, sort_keys=True, ensure_ascii=False) + json.dumps(candidates, sort_keys=True, ensure_ascii=False) + provider + model + str(fallback_provider or "") + fallback_model + PROMPT_SCHEMA_VERSION + json.dumps(_prompt_cache_token(), sort_keys=True, ensure_ascii=False) + "v3"
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
@@ -1600,6 +1636,15 @@ def _cleanup_llm_jobs() -> None:
 
 def _rewrite_service() -> RewriteService:
     return RewriteService(analysis_pipeline)
+
+
+def _ai_review_prompt_fields() -> dict[str, str]:
+    metadata = ai_review_prompt_metadata()
+    return {
+        "llm_prompt_id": str(metadata["id"]),
+        "llm_prompt_version": str(metadata["version"]),
+        "llm_prompt_sha256": str(metadata["sha256"]),
+    }
 
 
 def _build_health_response() -> HealthResponse:

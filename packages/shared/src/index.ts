@@ -68,6 +68,9 @@ export interface CheckResponse {
   llm_provider?: string | null;
   llm_model?: string | null;
   llm_response_mode?: string | null;
+  llm_prompt_id?: string | null;
+  llm_prompt_version?: string | null;
+  llm_prompt_sha256?: string | null;
   llm?: Record<string, unknown> | null;
   local_suggestion_count?: number;
   ai_suggestion_count?: number;

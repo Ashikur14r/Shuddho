@@ -169,6 +169,9 @@ export interface AnalyzeResponse {
   llm_provider?: string | null;
   llm_model?: string | null;
   llm_response_mode?: string | null;
+  llm_prompt_id?: string | null;
+  llm_prompt_version?: string | null;
+  llm_prompt_sha256?: string | null;
   local_suggestion_count?: number;
   ai_suggestion_count?: number;
   rejected_ai_suggestion_count?: number;
@@ -315,6 +318,8 @@ export interface HealthDeepResponse extends HealthResponse {
     max_candidates?: number;
     max_candidate_chars?: number;
     max_ai_text_chars?: number;
+    prompt_library_version?: string;
+    prompt?: Record<string, unknown>;
   };
   lexicon: LexiconHealth;
 }
@@ -427,6 +432,9 @@ export interface CheckResponse {
   llm_provider?: string | null;
   llm_model?: string | null;
   llm_response_mode?: string | null;
+  llm_prompt_id?: string | null;
+  llm_prompt_version?: string | null;
+  llm_prompt_sha256?: string | null;
   llm?: Record<string, unknown> | null;
   local_suggestion_count?: number;
   ai_suggestion_count?: number;

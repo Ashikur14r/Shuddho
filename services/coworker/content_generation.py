@@ -4,7 +4,11 @@ import json
 import re
 from typing import Any
 
-PROMPT_VERSION = "rukh-content-v2"
+from services.prompt_library import CONTENT_GENERATION_PROMPT_ID, active_prompt
+
+_CONTENT_GENERATION_PROMPT = active_prompt(CONTENT_GENERATION_PROMPT_ID)
+PROMPT_ID = _CONTENT_GENERATION_PROMPT.id
+PROMPT_VERSION = _CONTENT_GENERATION_PROMPT.current_version
 
 CONTENT_TASK_TYPES = frozenset({
     "factual_writing",
