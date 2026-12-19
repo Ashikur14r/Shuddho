@@ -414,7 +414,7 @@ export type GitHubRepositoryFile = {
 export type FlyCodeStatus = {
   generation_enabled: boolean; repository_execution_enabled: boolean; automated_repair_enabled: boolean;
   github_write_enabled: false; max_workspace_files: number; max_workspace_bytes: number; max_patch_files: number;
-  supported_test_profiles: string[]; qualified_test_profiles?: string[]; max_repair_attempts?: number;
+  supported_test_profiles?: string[]; qualified_test_profiles?: string[]; max_repair_attempts?: number;
 };
 export type FlyFileOrigin = { repository: string; branch: string; commit_sha: string; blob_sha: string; source_sha256: string };
 export type FlyWorkspaceFile = {
