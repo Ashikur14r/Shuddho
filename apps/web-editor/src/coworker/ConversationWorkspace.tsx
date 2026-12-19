@@ -76,6 +76,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
   const [choice, setChoice] = useState<SubmissionIntent | null>(null);
   const [capabilitiesReady, setCapabilitiesReady] = useState(typeof client.runtimeManifest !== "function");
   const [workAvailable, setWorkAvailable] = useState(typeof client.runtimeManifest !== "function");
+  const [weeklyBriefingCreateAvailable, setWeeklyBriefingCreateAvailable] = useState(typeof client.runtimeManifest !== "function");
   const intent: SubmissionIntent = choice ?? (chatAvailable || !capabilitiesReady ? "chat" : "save");
   const submitting = useRef(false);
   const scope = useRef<AbortController | null>(null);
@@ -313,15 +314,22 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
   useEffect(() => {
     const controller = new AbortController();
     if (typeof client.runtimeManifest !== "function") return;
+    setCapabilitiesReady(false);
+    setWorkAvailable(false);
+    setWeeklyBriefingCreateAvailable(false);
+    setChatAvailable(false);
+    setGroundedAvailable(false);
     client.runtimeManifest(controller.signal).then(result => {
       if (!controller.signal.aborted) {
         const enabled = result.capabilities.conversation_replies === true;
         setChatAvailable(enabled);
-        setWorkAvailable(result.capabilities.agent_runtime === true && result.capabilities.runtime_v3 === true);
+        setWorkAvailable(result.capabilities.agent_runtime === true && result.capabilities.runtime_v3 === true
+          && result.editor_route_support?.conversation_task_briefs === true);
+        setWeeklyBriefingCreateAvailable(result.editor_route_support?.weekly_briefing_create === true);
         setCapabilitiesReady(true);
         setGroundedAvailable(enabled && result.capabilities.grounded_conversation_replies === true);
       }
-    }).catch(() => { if (!controller.signal.aborted) { setChatAvailable(false); setWorkAvailable(false); setGroundedAvailable(false); setCapabilitiesReady(true); } });
+    }).catch(() => { if (!controller.signal.aborted) { setChatAvailable(false); setWorkAvailable(false); setWeeklyBriefingCreateAvailable(false); setGroundedAvailable(false); setCapabilitiesReady(true); } });
     return () => controller.abort();
   }, [client]);
 
@@ -1024,7 +1032,7 @@ export default function ConversationWorkspace({ client, openAgent, initialDraft 
                 </div>
                 {projectContext && projectContext.id === projectId && item.sequence === selectedConversation?.message_sequence &&
                   projectContext.resources.some(r => r.resource_type === "conversation" && r.resource_id === item.conversation_id) &&
-                  <WeeklyBriefing key={projectContext.id + ":" + projectContext.revision + ":" + item.id} client={client} project={projectContext} messageId={item.id} text={item.text} />}
+                  <WeeklyBriefing key={projectContext.id + ":" + projectContext.revision + ":" + item.id} client={client} project={projectContext} messageId={item.id} text={item.text} creationAvailable={weeklyBriefingCreateAvailable} />}
                 {(item.assistant_reply || replyingId === item.id || replyErrors[item.id]) && <ConversationReply reply={item.assistant_reply}
                   pending={replyingId === item.id} error={replyErrors[item.id]} disabled={composerDisabled}
                   grounded={item.selected_sources.length > 0} retry={() => { void askForReply(item, true); }}

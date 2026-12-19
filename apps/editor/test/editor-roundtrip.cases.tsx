@@ -28,7 +28,7 @@ function visibleAlertText(tree: ReactTestRenderer): string {
   }).flatMap(node => node.children).join(" ");
 }
 
-async function withEditor(options: { search?: string; existing?: boolean; loseMessage?: boolean; loseUpload?: boolean; loseCreate?: boolean; loseLink?: "conversation" | "document"; pauseUpload?: boolean; stale?: "unrelated" | "changed"; unavailableArtifact?: boolean } = {}, run: (fixture: any) => Promise<void>) {
+async function withEditor(options: { search?: string; existing?: boolean; loseMessage?: boolean; loseUpload?: boolean; loseCreate?: boolean; loseLink?: "conversation" | "document"; pauseUpload?: boolean; stale?: "unrelated" | "changed"; unavailableArtifact?: boolean; staleMetadata?: boolean; listedBinaryArtifact?: boolean } = {}, run: (fixture: any) => Promise<void>) {
   const originals = { window: globalThis.window, fetch: globalThis.fetch };
   const proto = CoworkerClient.prototype as unknown as Record<string, unknown>;
   const originalsByMethod = new Map<string, unknown>();
@@ -53,7 +53,7 @@ async function withEditor(options: { search?: string; existing?: boolean; loseMe
   } };
   const state: any = {
     documents: new Map(), conversations: new Map(), messages: new Map(), uploadKeys: new Map(), createKeys: new Map(), messageKeys: new Map(),
-    uploads: 0, creates: 0, appends: 0, destinations: [], metadataReads: 0,
+    uploads: 0, creates: 0, appends: 0, destinations: [], metadataReads: 0, documentMetadataReads: 0, downloads: 0, staleMetadata: options.staleMetadata,
     loseMessage: options.loseMessage, loseUpload: options.loseUpload, loseCreate: options.loseCreate, loseLink: options.loseLink, stale: options.stale,
     project: { id: projectId, name: "Writing project", description: "Original project instructions", revision: 1, created_at: now, updated_at: now,
       resources: options.existing ? [{ resource_type: "conversation", resource_id: conversationId, title: "Original chat" }] : [] },
@@ -62,9 +62,17 @@ async function withEditor(options: { search?: string; existing?: boolean; loseMe
   const chat = (id: string, title: string) => ({ id, title, message_sequence: 0, created_at: now, updated_at: now });
   if (options.existing) state.conversations.set(conversationId, chat(conversationId, "Original chat"));
   const methods: Record<string, unknown> = {
-    list: async () => ({ tasks: [] }),
+    runtimeManifest: async () => ({
+      capabilities: { conversations: true, artifact_services: true, work_services: true },
+      ...(state.staleMetadata ? {} : { editor_route_support: { document_metadata: true, artifact_metadata: true } }),
+    }),
+    list: async () => ({ tasks: options.listedBinaryArtifact ? [{
+      id: "task", instruction: "Report PDF", created_at: now, artifacts: [{ id: artifactId, filename: "report.pdf", content_type: "application/pdf", byte_size: 20, created_at: now }]
+    }] : [] }),
     documents: async () => ({ documents: [...state.documents.values()] }),
     document: async (id: string) => {
+      state.documentMetadataReads++;
+      if (state.staleMetadata) throw new WorkspaceError("Not Found", 404);
       const item = state.documents.get(id);
       if (!item || item.deleted || item.expired) throw new WorkspaceError("This source is no longer available.", 404);
       return structuredClone(item);
@@ -129,11 +137,13 @@ async function withEditor(options: { search?: string; existing?: boolean; loseMe
     },
     artifact: async (id: string) => {
       assert.equal(id, artifactId); state.metadataReads++;
+      if (state.staleMetadata) throw new WorkspaceError("Not Found", 404);
       if (options.unavailableArtifact) throw new WorkspaceError("Artifact origin is unavailable.", 404);
       return { artifact: { id, filename: "old-draft.txt", content_type: "text/plain", byte_size: Buffer.byteLength(state.artifactText), sha256: sha256(state.artifactText), created_at: now },
         task_id: randomUUID(), origin: { conversation_id: conversationId, project_id: projectId } };
     },
     readTextArtifact: async () => state.artifactText,
+    download: async () => { state.downloads++; },
   };
   for (const [key, value] of Object.entries(methods)) { originalsByMethod.set(key, proto[key]); proto[key] = value; }
   let tree: ReactTestRenderer;
@@ -360,6 +370,73 @@ for (const unavailable of ["deleted", "expired"] as const) {
     });
   });
 }
+
+test("stale document metadata route blocks handoff before uploads or project conversation mutations", async () => {
+  await withEditor({ staleMetadata: true }, async f => {
+    await f.newDocument(); await f.text("A private draft"); await f.click("rukh-handoff-button");
+    assert.equal(f.state.uploads, 0);
+    assert.equal(f.state.creates, 0);
+    assert.equal(f.state.project.resources.length, 0);
+    assert.equal(f.state.appends, 0);
+    assert.equal(f.state.destinations.length, 0);
+    assert.match(visibleAlertText(f.tree), /handoff.*unavailable/i);
+    // Saving an independent copy is supported via the existing upload/manifest.
+    await f.click("rukh-save-workspace-button");
+    assert.equal(f.state.uploads, 1);
+    assert.equal(f.state.appends, 0);
+  });
+});
+
+test("restored saved copy on a stale API requires review without a metadata GET or duplicate upload", async () => {
+  await withEditor({}, async f => {
+    await f.newDocument(); await f.text("Keep this saved source"); await f.click("rukh-save-workspace-button");
+    assert.equal(f.state.uploads, 1);
+    const reads = f.state.documentMetadataReads;
+    f.state.staleMetadata = true;
+    await f.remount();
+    assert.equal(f.state.documentMetadataReads, reads);
+    assert.equal(f.tree.root.findByProps({ "aria-label": "Bangla editor" }).props.value, "Keep this saved source");
+    assert.match(visibleAlertText(f.tree), /verification.*unavailable/i);
+    await f.click("rukh-save-workspace-button");
+    assert.equal(f.state.documentMetadataReads, reads);
+    assert.equal(f.state.uploads, 1);
+    assert.match(visibleAlertText(f.tree), /verification.*unavailable/i);
+  });
+});
+
+test("stale metadata does not prevent primary downloads of owned listed binary artifacts", async () => {
+  await withEditor({ staleMetadata: true, listedBinaryArtifact: true }, async f => {
+    const button = f.tree.root.findAllByType("button").find((node: ReactTestInstance) => node.children.includes("Download"));
+    assert.ok(button);
+    await act(async () => button.props.onClick()); await f.settle();
+    assert.equal(f.state.downloads, 1);
+    assert.equal(f.state.metadataReads, 0);
+  });
+});
+
+test("stale artifact-origin verification prevents a provenance-bound save without discarding the edit", async () => {
+  await withEditor({ existing: true, search: `?artifact_id=${artifactId}` }, async f => {
+    const reads = f.state.metadataReads;
+    assert.ok(reads > 0);
+    f.state.staleMetadata = true;
+    await f.text("Edited private output");
+    await f.click("rukh-save-workspace-button");
+    assert.equal(f.state.metadataReads, reads);
+    assert.equal(f.state.uploads, 0);
+    assert.equal(f.tree.root.findByProps({ "aria-label": "Bangla editor" }).props.value, "Edited private output");
+    assert.match(visibleAlertText(f.tree), /artifact origin verification.*unavailable/i);
+  });
+});
+
+test("stale artifact metadata route stops open before an unimplemented GET or any draft mutation", async () => {
+  await withEditor({ existing: true, search: `?artifact_id=${artifactId}`, staleMetadata: true }, async f => {
+    assert.equal(f.state.metadataReads, 0);
+    assert.equal(f.tree.root.findByProps({ "aria-label": "Bangla editor" }).props.value, "");
+    assert.equal(f.state.uploads, 0);
+    assert.equal(f.state.appends, 0);
+    assert.match(visibleAlertText(f.tree), /artifact.*unavailable/i);
+  });
+});
 
 test("Writing App fails closed when its artifact or origin is no longer available", async () => {
   await withEditor({ existing: true, search: `?artifact_id=${artifactId}`, unavailableArtifact: true }, async f => {

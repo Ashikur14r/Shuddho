@@ -29,8 +29,8 @@ test("Bangla and English weekly requests are suggestions, never send permission"
   assert.equal(nextDhaka(4, "09:00", Date.parse("2026-12-17T03:00Z")), "2026-12-24T03:00:00.000Z");
 });
 
-async function scenario(text: string, check: (tree: ReactTestRenderer, calls: any[]) => Promise<void>,
-  options: { goalRevision?: number; rejectSchedule?: boolean; loseCorrected?: boolean; throttleRetry?: boolean } = {}) {
+async function scenario(text: string, check: (tree: ReactTestRenderer, calls: any[], client: CoworkerClient) => Promise<void>,
+  options: { goalRevision?: number; rejectSchedule?: boolean; loseCorrected?: boolean; throttleRetry?: boolean; creationAvailable?: boolean } = {}) {
   const calls: any[] = [];
   const goal = { id: "goal", revision: options.goalRevision ?? 1, project_id: project.id, state: "active", objective: request,
     constraints: ["Private only"], authorized_resources: [{ kind: "document", reference: "one" }], budget: { max_runs: 4 } };
@@ -58,10 +58,10 @@ async function scenario(text: string, check: (tree: ReactTestRenderer, calls: an
   } as unknown as CoworkerClient;
   let tree!: ReactTestRenderer;
   try {
-    await act(async () => { tree = create(<WeeklyBriefing client={client} project={project} messageId="msg" text={text} />); });
+    await act(async () => { tree = create(<WeeklyBriefing client={client} project={project} messageId="msg" text={text} creationAvailable={options.creationAvailable ?? true} />); });
     await act(async () => tree.root.findByType("button").props.onClick());
     assert.equal(calls.length, 0);
-    await check(tree, calls);
+    await check(tree, calls, client);
   } finally { if (tree) await act(async () => tree.unmount()); }
 }
 
@@ -166,4 +166,41 @@ test("rate limiting after an ambiguous reply cannot reopen the approved scope", 
     assert.deepEqual(calls[2], calls[0]);
     assert.equal(tree.root.findByProps({ role: "status" }).type, "p");
   }, { throttleRetry: true });
+});
+
+test("a stale creation route does not remove the existing weekly language revision flow", async () => {
+  await scenario(followup, async (tree, calls) => {
+    await act(async () => tree.root.findByProps({ "aria-label": "Weekly briefing" }).props.onChange({ target: { value: "schedule" } }));
+    await act(async () => tree.root.findByType("form").props.onSubmit({ preventDefault() {} }));
+    assert.deepEqual(calls, [["schedule", 3, { goal_revision: 1, output_language: "ar" }]]);
+  }, { creationAvailable: false });
+});
+
+test("a captured weekly approval cannot create after its route support is withdrawn", async () => {
+  await scenario(request, async (tree, calls, client) => {
+    await act(async () => tree.root.findAllByProps({ type: "checkbox" })[0].props.onChange({ target: { checked: true } }));
+    const approval = tree.root.findByType("form").props.onSubmit;
+    await act(async () => tree.update(<WeeklyBriefing client={client} project={project} messageId="msg" text={request} creationAvailable={false} />));
+    await act(async () => approval({ preventDefault() {} }));
+    assert.deepEqual(calls, []);
+  });
+});
+
+test("withdrawn weekly route support is checked again after calendar subscription validation", async () => {
+  await scenario(request, async (tree, calls, client) => {
+    await act(async () => tree.root.findAllByProps({ type: "checkbox" })[0].props.onChange({ target: { checked: true } }));
+    await act(async () => tree.root.findByProps({ "aria-label": "Calendar" }).props.onChange({ target: { value: "active" } }));
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    Object.assign(client, { connectorReadSubscription: async () => {
+      await pending;
+      return { subscription: { grant_id: "active", state: "active", expires_at: "2099-01-01T00:00:00Z" } };
+    } });
+    const approve = tree.root.findByType("form").props.onSubmit;
+    let approval!: Promise<void>;
+    await act(async () => { approval = approve({ preventDefault() {} }); });
+    await act(async () => tree.update(<WeeklyBriefing client={client} project={project} messageId="msg" text={request} creationAvailable={false} />));
+    await act(async () => { release(); await approval; });
+    assert.deepEqual(calls, []);
+  });
 });
