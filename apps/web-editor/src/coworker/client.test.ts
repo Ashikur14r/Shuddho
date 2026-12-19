@@ -145,6 +145,25 @@ test("Writing upload carries one persisted identity with the exact bytes on ever
   } finally { globalThis.fetch = original; }
 });
 
+test("editor route support discovery opts in and retains missing markers on stale APIs", async () => {
+  const original = globalThis.fetch;
+  let matching = false;
+  globalThis.fetch = (async (url, options) => {
+    assert.equal(String(url), "/backend/api/v1/runtime-manifest?editor_route_support=true");
+    assert.equal(new Headers(options?.headers).get("Authorization"), "Bearer metadata-owner-token");
+    return new Response(JSON.stringify({
+      capabilities: { agent_runtime: true },
+      ...(matching ? { editor_route_support: { document_metadata: true } } : {}),
+    }), { headers: { "Content-Type": "application/json" } });
+  }) as typeof fetch;
+  try {
+    const client = new CoworkerClient("/backend", async () => "metadata-owner-token");
+    assert.equal((await client.runtimeManifest()).editor_route_support, undefined);
+    matching = true;
+    assert.equal((await client.runtimeManifest()).editor_route_support?.document_metadata, true);
+  } finally { globalThis.fetch = original; }
+});
+
 test("Writing metadata reads use direct owned endpoints and preserve precise project conflicts", async () => {
   const original = globalThis.fetch;
   const seen: Array<{ url: string; options?: RequestInit }> = [];

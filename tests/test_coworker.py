@@ -2834,6 +2834,28 @@ def test_runtime_manifest_is_authenticated_sanitized_and_uncached(
     value = response.json()
     assert value["schema_version"] == 2
     assert value["source_revision"] == "a" * 40
+    assert "editor_route_support" not in value
+    opted_in = client.get("/api/v1/runtime-manifest?editor_route_support=true", headers=headers())
+    assert opted_in.status_code == 200
+    assert opted_in.headers["Cache-Control"] == "no-store"
+    supported = opted_in.json()
+    assert {key: val for key, val in supported.items() if key != "editor_route_support"} == value
+    assert supported["editor_route_support"] == {
+        "conversation_task_briefs": True, "weekly_briefing_create": True,
+        "document_metadata": True, "artifact_metadata": True,
+    }
+    # Every advertised route group must still be registered on the mounted
+    # API router, independent of configured authority.
+    from services.coworker.api import router
+
+    registered = {(method, route.path) for route in router.routes for method in route.methods}
+    assert {
+        ("POST", "/api/v1/conversations/{conversation_id}/messages/{message_id}/task-brief/propose"),
+        ("POST", "/api/v1/conversations/{conversation_id}/messages/{message_id}/task-brief/preview"),
+        ("POST", "/api/v1/automations/weekly-briefing"),
+        ("GET", "/api/v1/documents/{document_id}"),
+        ("GET", "/api/v1/artifacts/{artifact_id}"),
+    } <= registered
     assert value["capabilities"]["coworker"] is True
     assert value["capabilities"]["action_proposals"] is True
     assert value["capabilities"]["agent_browser_read"] is False

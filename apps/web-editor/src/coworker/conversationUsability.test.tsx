@@ -837,7 +837,8 @@ test("first Work submission in a project uses its accepted turn exactly once and
       events.push([id, type, link].join("/"));
       return { ...project, resources: [{ resource_type: type, resource_id: link }] };
     },
-    runtimeManifest: async () => ({ capabilities: { conversation_replies: true, agent_runtime: true, runtime_v3: true } }),
+    runtimeManifest: async () => ({ capabilities: { conversation_replies: true, agent_runtime: true, runtime_v3: true },
+      editor_route_support: { conversation_task_briefs: true, weekly_briefing_create: true } }),
     conversationHistory: async () => ({ items: [...items] }),
     conversations: async () => ({ items: items.length ? [{ ...record, message_sequence: 1 }] : [] }),
     appendConversationMessage: async (id: string, text: string) => {
@@ -895,6 +896,63 @@ test("disabled Work and unsupported Chat require an explicit alternative, Save o
   }, data);
 });
 
+test("stale runtime manifest cannot offer unimplemented task-brief routes despite enabled Agent flags", async () => {
+  const { data, proposals, previews } = handoffFixture();
+  // Production's older manifest advertised these broad flags, not the reviewed
+  // proposal/preview route contract introduced by later API code.
+  Object.assign(data.client, {
+    runtimeManifest: async () => ({ capabilities: { conversation_replies: true, agent_runtime: true, runtime_v3: true } }),
+  });
+  await mount(async tree => {
+    assert.equal(tree.root.findAllByProps({ "aria-label": "Turn into work" }).length, 0);
+    await act(async () => tree.root.findByProps({ "aria-label": "Work" }).props.onClick());
+    await send(tree, "Draft the document");
+    assert.equal(data.calls.messages.length, 0);
+    assert.deepEqual(proposals, []);
+    assert.deepEqual(previews, []);
+    await act(async () => tree.root.findByProps({ "aria-label": "Save only" }).props.onClick());
+    await send(tree, "Draft the document");
+    assert.equal(data.calls.messages.length, 1);
+    assert.equal(data.calls.dispatches, 0);
+  }, data);
+});
+
+for (const supported of [false, true]) {
+  test(`${supported ? "matching" : "stale"} runtime manifest gates new weekly briefing creation independently in a linked project`, async () => {
+    const conversationId = "12345678-1234-4234-8234-123456789012";
+    const data = fixture([{ ...record, id: conversationId, message_sequence: 1 }]);
+    let preflight = 0;
+    const project = { id: "p", name: "Planning", revision: 1, resources: [
+      { resource_type: "conversation", resource_id: conversationId },
+      { resource_type: "document", resource_id: "doc", title: "Plan" },
+    ] };
+    Object.assign(data.client, {
+      project: async () => project,
+      runtimeManifest: async () => ({
+        capabilities: { conversation_replies: true, agent_runtime: true, runtime_v3: true, personal_goals: true, automations: true },
+        ...(supported ? { editor_route_support: { weekly_briefing_create: true } } : {}),
+      }),
+      conversationHistory: async () => ({ items: [{
+        id: "m", conversation_id: conversationId, sequence: 1, text: "Every Thursday at 09:00 Dhaka time make a Spanish project brief",
+        created_at: timestamp, selected_sources: [], resource_links: [],
+      }] }),
+      goals: async () => { preflight++; return { enabled: true, goals: [] }; },
+      automations: async () => ({ enabled: true, automations: [] }),
+      connectorReadGrants: async () => ({ enabled: false, grants: [] }),
+    });
+    await mount(async tree => {
+      const review = tree.root.findAllByType("button").filter(button => button.children.includes("Review weekly briefing"));
+      assert.equal(review.length, supported ? 1 : 0);
+      assert.equal(preflight, 0);
+      assert.equal(JSON.stringify(tree.toJSON()).includes("Weekly briefing creation is unavailable"), !supported);
+      if (supported) {
+        await act(async () => review[0].props.onClick());
+        assert.equal(preflight, 1);
+      }
+    }, data, {}, "?project=p&conversation=" + conversationId);
+  });
+}
+
 function handoffFixture() {
   const data = fixture();
   const items: ConversationMessageRecord[] = [1, 2].map(sequence => ({
@@ -909,7 +967,8 @@ function handoffFixture() {
     output_language: "auto", interaction_language: "bn", source_languages: ["en"], timezone: "Asia/Dhaka",
     deliverable_languages: { Report: "bn", "Team email": "en" } };
   Object.assign(data.client, {
-    runtimeManifest: async () => ({ capabilities: { conversation_replies: true, agent_runtime: true, runtime_v3: true } }),
+    runtimeManifest: async () => ({ capabilities: { conversation_replies: true, agent_runtime: true, runtime_v3: true },
+      editor_route_support: { conversation_task_briefs: true, weekly_briefing_create: true } }),
     conversations: async () => ({ items: [{ ...record, message_sequence: items.length }] }),
     conversationHistory: async () => ({ items: [...items] }),
     appendConversationMessage: async (id: string, text: string, key: string) => {
@@ -1032,7 +1091,7 @@ for (const available of [true, false]) {
         resource_id: taskId, summary: {} }] } as unknown as AgentRun);
     Object.assign(data.client, {
       runtimeManifest: async () => ({ capabilities: { conversation_replies: true, grounded_conversation_replies: true,
-        agent_runtime: true, runtime_v3: true } }),
+        agent_runtime: true, runtime_v3: true }, editor_route_support: { conversation_task_briefs: true, weekly_briefing_create: true } }),
       task: async () => ({ id: taskId, state: "completed", artifacts: [artifact] }),
       proposeConversationTaskBrief: async () => { proposals++; },
       replyToConversationMessage: async () => { replies++; return { state: "completed", text: "The deadline is 17 December. [[src-1]]",
