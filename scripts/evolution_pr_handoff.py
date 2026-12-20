@@ -142,7 +142,7 @@ def prepare_handoff(candidate: Candidate, review: Review, *, permitted_paths: tu
     """
     digest = candidate_sha256(candidate)
     _require(type(review) is Review and _identifier(review.reviewer_id)
-             and review.reviewer_id != candidate.proposer_id and review.decision == "approve"
+             and review.reviewer_id.casefold() != candidate.proposer_id.casefold() and review.decision == "approve"
              and review.candidate_sha256 == digest and _aware(now) and _aware(review.expires_at)
              and review.expires_at > now, "Current independent exact-candidate review is required.")
     _require(type(permitted_paths) is tuple and 1 <= len(permitted_paths) <= 12
