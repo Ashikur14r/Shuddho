@@ -893,3 +893,19 @@ test("a reviewed briefing submits one authenticated owner request with the conve
     assert.equal(options?.redirect, "error");
   } finally { globalThis.fetch = original; }
 });
+
+test("a source download aborted during body read never creates a private download", async context => {
+  const controller = new AbortController();
+  let created = 0;
+  context.mock.method(URL, "createObjectURL", () => { created++; return "blob:unexpected"; });
+  const response = new Response("private");
+  context.mock.method(response, "blob", async () => {
+    controller.abort();
+    return new Blob(["private"]);
+  });
+  context.mock.method(globalThis, "fetch", async () => response);
+  const client = new CoworkerClient("/backend", async () => "owner-download-token");
+  await assert.rejects(client.downloadSourceDocument({ id: "00000000-0000-4000-8000-000000000001",
+    filename: "private.txt", kind: "txt", state: "uploaded", byte_size: 7 }, controller.signal), { name: "AbortError" });
+  assert.equal(created, 0);
+});
