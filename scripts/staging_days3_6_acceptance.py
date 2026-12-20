@@ -15,9 +15,10 @@ import re
 import stat
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from scripts.staging_migration_alignment import MigrationAlignmentError, migration_graph
+from services.coworker.research import public_source_url
 
 
 class Days36EvidenceError(ValueError):
@@ -808,25 +809,35 @@ def check_day6(release: dict, data: object, frozen: datetime) -> datetime:
                 source_id = referenced(citation.get("source_id"), "day6.source_id")
                 referenced(citation.get("title"), "day6.source.title")
                 url = text(citation.get("url"), "day6.source.url")
-                parsed = urlsplit(url)
+                public_url_error = "day6 research source URL must be a public HTTPS source without credentials"
+                # urlsplit silently discards some controls. Validate the
+                # original URL before parsing, including encoded controls.
+                need(len(url) <= 2048 and not re.search(r"[\s\\\x00-\x1f\x7f]", url)
+                     and not re.search(r"[\x00-\x1f\x7f\\]", unquote(url)), public_url_error)
+                try:
+                    parsed = urlsplit(url)
+                except ValueError:
+                    raise Days36EvidenceError(public_url_error) from None
                 host = (parsed.hostname or "").rstrip(".").casefold()
                 try:
                     address = ipaddress.ip_address(host)
                 except ValueError:
-                    # Local DNS suffixes and noncanonical all-numeric IPv4
-                    # hosts are not public research provenance identifiers.
-                    labels = host.split(".")
-                    public_host = (
-                        len(labels) > 1 and all(labels)
-                        and not host.endswith((".local", ".localhost"))
-                        and not all(part.isdecimal() for part in labels)
-                    )
+                    # Reuse the runtime's pure DNS hostname policy, while
+                    # preserving the evidence contract's support for distinct
+                    # nondefault HTTPS ports below. This does not resolve DNS.
+                    try:
+                        host = urlsplit(public_source_url(f"https://{host}/")).hostname
+                        public_host = bool(host)
+                    except ValueError:
+                        public_host = False
                 else:
-                    # IPv4 and IPv6 literals must be globally routable.
-                    public_host = address.is_global
+                    # Historical receipts allow global unicast IP literals.
+                    public_host = (address.is_global and not address.is_multicast
+                                   and getattr(address, "scope_id", None) is None)
+                    host = address.compressed
                 need(parsed.scheme == "https" and public_host
                      and parsed.username is None and parsed.password is None,
-                     "day6 research source URL must be a public HTTPS source without credentials")
+                     public_url_error)
                 # Validate the numeric port before canonicalizing the source
                 # origin. urlsplit() leaves malformed and out-of-range ports
                 # unchecked until .port is accessed.
@@ -854,7 +865,9 @@ def check_day6(release: dict, data: object, frozen: datetime) -> datetime:
                 source_urls.add(url_identity)
                 source_hashes.add(source_hash)
                 retrieved = when(citation.get("retrieved_at"), "day6.source.retrieved_at")
-                need(retrieved <= completed, "day6 source retrieval postdates verified comparison")
+                # Reviewed sources can predate admission, but a source retrieved
+                # after this case finished cannot support its generated output.
+                need(retrieved <= case_finished, "day6 source retrieval postdates its research run")
                 need(citation.get("quote_verified") is True, "day6 citation quote not verified")
         else:
             email = obj(row.get("email_draft"), "day6.email_draft")
