@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import { CoworkerClient, WorkspaceError, isTextArtifact, terminal, type ConversationRecord, type CoworkerTask, type CoworkerView, type EmailDraft, type ResearchOptions, type SkillId, type SourceDocument, type WorkSkill, type Workspace } from "./client";
 import DraftPreview, { draftTitle } from "./DraftPreview";
 import ActionWorkspace from "./ActionWorkspace";
@@ -37,6 +37,14 @@ const message = (error: unknown) => error instanceof Error ? error.message : "Th
 export function TaskResult({ task, client, revise, prepareEmail, prepareSocial }: { task: CoworkerTask; client: CoworkerClient; revise: () => void; prepareEmail?: (draft: EmailDraft) => void; prepareSocial?: (text: string) => void }) {
   const [downloadError, setDownloadError] = useState("");
   const [downloading, setDownloading] = useState("");
+  const downloadScope = useRef<AbortController | null>(null);
+  useLayoutEffect(() => {
+    const controller = new AbortController();
+    downloadScope.current = controller;
+    setDownloadError("");
+    setDownloading("");
+    return () => controller.abort();
+  }, [client, task.id]);
   const draft = task.draft;
   return <section className="cw-result" aria-label="Task result" data-task-id={task.id}>
     <div className="cw-result-heading"><div><span className="cw-eyebrow">Your work</span><h2 dir="auto" lang={draft?.output_language}>{draft ? draftTitle(draft) : "Your draft"}</h2></div><span className={`cw-status cw-status-${task.state}`}>{labels[task.state]}</span></div>
@@ -55,9 +63,12 @@ export function TaskResult({ task, client, revise, prepareEmail, prepareSocial }
     </>}
     {task.artifacts.length > 0 && <div className="cw-downloads" aria-label="Downloads">{task.artifacts.map(artifact => <div className="cw-download-item" key={artifact.id}>
       <button type="button" className="cw-secondary" disabled={Boolean(downloading)} onClick={async () => {
+        const signal = downloadScope.current?.signal;
+        if (!signal || signal.aborted) return;
         setDownloadError(""); setDownloading(artifact.id);
-        try { await client.download(artifact); } catch (error) { setDownloadError(message(error)); }
-        finally { setDownloading(""); }
+        try { await client.download(artifact, signal); }
+        catch (error) { if (!signal.aborted) setDownloadError(message(error)); }
+        finally { if (!signal.aborted) setDownloading(""); }
       }}><span aria-hidden="true">↓ </span>{downloading === artifact.id ? "Preparing…" : artifact.filename}</button>
       {isTextArtifact(artifact) && <a className="cw-secondary cw-open-editor-link" href={`/writing?artifact_id=${encodeURIComponent(artifact.id)}`}>Open in Writing Assistant</a>}
     </div>)}</div>}

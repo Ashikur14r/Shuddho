@@ -28,7 +28,7 @@ function visibleAlertText(tree: ReactTestRenderer): string {
   }).flatMap(node => node.children).join(" ");
 }
 
-async function withEditor(options: { search?: string; existing?: boolean; loseMessage?: boolean; loseUpload?: boolean; loseCreate?: boolean; loseLink?: "conversation" | "document"; pauseUpload?: boolean; stale?: "unrelated" | "changed"; unavailableArtifact?: boolean; staleMetadata?: boolean; listedBinaryArtifact?: boolean } = {}, run: (fixture: any) => Promise<void>) {
+async function withEditor(options: { search?: string; existing?: boolean; loseMessage?: boolean; loseUpload?: boolean; loseCreate?: boolean; loseLink?: "conversation" | "document"; pauseUpload?: boolean; stale?: "unrelated" | "changed"; unavailableArtifact?: boolean; staleMetadata?: boolean; listedBinaryArtifact?: boolean; listedSourceFile?: boolean; pauseDownload?: boolean; binaryArtifactDetail?: boolean } = {}, run: (fixture: any) => Promise<void>) {
   const originals = { window: globalThis.window, fetch: globalThis.fetch };
   const proto = CoworkerClient.prototype as unknown as Record<string, unknown>;
   const originalsByMethod = new Map<string, unknown>();
@@ -53,11 +53,21 @@ async function withEditor(options: { search?: string; existing?: boolean; loseMe
   } };
   const state: any = {
     documents: new Map(), conversations: new Map(), messages: new Map(), uploadKeys: new Map(), createKeys: new Map(), messageKeys: new Map(),
-    uploads: 0, creates: 0, appends: 0, destinations: [], metadataReads: 0, documentMetadataReads: 0, downloads: 0, staleMetadata: options.staleMetadata,
+    uploads: 0, creates: 0, appends: 0, destinations: [], metadataReads: 0, documentMetadataReads: 0, downloads: 0, pendingDownloads: [], staleMetadata: options.staleMetadata,
     loseMessage: options.loseMessage, loseUpload: options.loseUpload, loseCreate: options.loseCreate, loseLink: options.loseLink, stale: options.stale,
     project: { id: projectId, name: "Writing project", description: "Original project instructions", revision: 1, created_at: now, updated_at: now,
       resources: options.existing ? [{ resource_type: "conversation", resource_id: conversationId, title: "Original chat" }] : [] },
     artifactText: "একই প্রকল্পে ফিরে যান।",
+  };
+  if (options.listedSourceFile) state.documents.set("00000000-0000-4000-8000-000000000006", {
+    id: "00000000-0000-4000-8000-000000000006", filename: "private-source.pdf",
+    kind: "pdf", byte_size: 20, sha256: "a".repeat(64), state: "uploaded", created_at: now,
+  });
+  const downloadFile = async (_file: unknown, signal?: AbortSignal) => {
+    state.downloads++;
+    if (options.pauseDownload) await new Promise<void>((resolve, reject) => {
+      state.pendingDownloads.push({ signal, resolve, reject });
+    });
   };
   const chat = (id: string, title: string) => ({ id, title, message_sequence: 0, created_at: now, updated_at: now });
   if (options.existing) state.conversations.set(conversationId, chat(conversationId, "Original chat"));
@@ -139,11 +149,12 @@ async function withEditor(options: { search?: string; existing?: boolean; loseMe
       assert.equal(id, artifactId); state.metadataReads++;
       if (state.staleMetadata) throw new WorkspaceError("Not Found", 404);
       if (options.unavailableArtifact) throw new WorkspaceError("Artifact origin is unavailable.", 404);
-      return { artifact: { id, filename: "old-draft.txt", content_type: "text/plain", byte_size: Buffer.byteLength(state.artifactText), sha256: sha256(state.artifactText), created_at: now },
+      return { artifact: options.binaryArtifactDetail ? { id, filename: "report.pdf", content_type: "application/pdf", byte_size: 20, sha256: "a".repeat(64), created_at: now } : { id, filename: "old-draft.txt", content_type: "text/plain", byte_size: Buffer.byteLength(state.artifactText), sha256: sha256(state.artifactText), created_at: now },
         task_id: randomUUID(), origin: { conversation_id: conversationId, project_id: projectId } };
     },
     readTextArtifact: async () => state.artifactText,
-    download: async () => { state.downloads++; },
+    download: downloadFile,
+    downloadSourceDocument: downloadFile,
   };
   for (const [key, value] of Object.entries(methods)) { originalsByMethod.set(key, proto[key]); proto[key] = value; }
   let tree: ReactTestRenderer;
@@ -494,4 +505,66 @@ test("Writing App never restores or writes the previous owner's draft after dire
     await f.newDocument(); await f.text("Owner B's new draft");
     assert.equal(JSON.parse(f.sessionStorage.getItem("rukh-editor-draft:owner-b")).text, "Owner B's new draft");
   });
+});
+
+
+test("Writing App aborts the old owner's artifact download without clearing the new owner's download", async () => {
+  await withEditor({ listedBinaryArtifact: true, pauseDownload: true }, async f => {
+    const download = () => f.tree.root.findByProps({ "aria-label": "Download report.pdf" });
+    await act(async () => { download().props.onClick(); });
+    const old = f.state.pendingDownloads[0];
+    assert.ok(old.signal, "private artifact download must have a cancellable owner scope");
+    await f.switchOwner("owner-b");
+    assert.equal(old.signal.aborted, true);
+    await act(async () => { download().props.onClick(); });
+    const next = f.state.pendingDownloads[1];
+    assert.equal(next.signal.aborted, false);
+    await act(async () => { old.reject(new Error("Owner A private failure")); });
+    assert.equal(visibleAlertText(f.tree), "");
+    assert.equal(download().props.disabled, true, "late old response must not release current download");
+    await act(async () => { next.resolve(); });
+    assert.equal(download().props.disabled, false);
+  });
+});
+
+test("Writing App cancels a source download on leaving Documents", async () => {
+  await withEditor({ listedSourceFile: true, pauseDownload: true }, async f => {
+    const download = () => f.tree.root.findByProps({ "aria-label": "Download private-source.pdf" });
+    await act(async () => { download().props.onClick(); });
+    const pending = f.state.pendingDownloads[0];
+    assert.ok(pending.signal, "private source download must have a cancellable navigation scope");
+    const history = f.tree.root.findByProps({ "aria-label": "Writing Assistant document sections" })
+      .findAllByType("button").find((button: ReactTestInstance) => button.children.includes("Version history"));
+    await act(async () => { history.props.onClick(); });
+    assert.equal(pending.signal.aborted, true);
+    await act(async () => { pending.resolve(); });
+    const documents = f.tree.root.findByProps({ "aria-label": "Writing Assistant document sections" })
+      .findAllByType("button").find((button: ReactTestInstance) => button.children.includes("Documents"));
+    await act(async () => { documents.props.onClick(); });
+    assert.equal(download().props.disabled, false);
+    assert.equal(f.tree.root.findAllByProps({ role: "status" }).some((node: ReactTestInstance) => node.children.join("").includes("Download started")), false);
+  });
+});
+
+test("Writing App cancels a deep-linked binary artifact download on owner replacement", async () => {
+  await withEditor({ search: `?artifact_id=${artifactId}`, binaryArtifactDetail: true, pauseDownload: true }, async f => {
+    const old = f.state.pendingDownloads[0];
+    assert.ok(old.signal, "private deep link downloads require the same cancellable owner scope");
+    await f.switchOwner("owner-b");
+    assert.equal(old.signal.aborted, true);
+    await act(async () => { old.resolve(); });
+    assert.equal(f.tree.root.findAllByProps({ role: "status" }).some((node: ReactTestInstance) => node.children.join("").includes("Download started")), false);
+    if (f.state.pendingDownloads[1]) await act(async () => { f.state.pendingDownloads[1].resolve(); });
+  });
+});
+
+test("Writing App aborts pending private downloads when the editor unmounts", async () => {
+  let pending: { signal: AbortSignal; resolve: () => void } | undefined;
+  await withEditor({ listedBinaryArtifact: true, pauseDownload: true }, async f => {
+    await act(async () => { f.tree.root.findByProps({ "aria-label": "Download report.pdf" }).props.onClick(); });
+    pending = f.state.pendingDownloads[0];
+    assert.equal(pending?.signal.aborted, false);
+  });
+  assert.equal(pending?.signal.aborted, true);
+  pending?.resolve();
 });

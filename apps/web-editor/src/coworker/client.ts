@@ -1440,6 +1440,7 @@ export class CoworkerClient {
     const id = identifier(source.id);
     const response = await this.response(`/api/v1/documents/${id}/content`, { signal });
     const blob = await response.blob();
+    signal?.throwIfAborted();
     if (blob.size !== source.byte_size) {
       throw new WorkspaceError("The downloaded file size does not match its saved metadata.");
     }
