@@ -1181,13 +1181,51 @@ class AutomationRepository:
                 snapshot_ids.extend(selected)
         return used_grants, snapshot_ids
 
+    @staticmethod
+    def _occurrence_overlap(
+        db: Session, automation_id: str, occurrence: AutomationOccurrence | None,
+        *, recovering: bool = False,
+    ) -> bool:
+        # An occurrence reserves the overlap slot as soon as its accepting row
+        # commits, before AgentRepository.create commits or links its run. A
+        # retry of that occurrence owns its own reservation. If legacy data has
+        # several unlinked accepting rows, recover the oldest one first.
+        pending = and_(
+            AutomationOccurrence.run_id.is_(None),
+            AutomationOccurrence.state == "accepting",
+        )
+        if recovering and occurrence is not None:
+            pending = and_(pending, or_(
+                AutomationOccurrence.created_at < occurrence.created_at,
+                and_(AutomationOccurrence.created_at == occurrence.created_at,
+                     AutomationOccurrence.id < occurrence.id),
+            ))
+        query = select(AutomationOccurrence.id).outerjoin(
+            AgentRun, AgentRun.id == AutomationOccurrence.run_id,
+        ).where(
+            AutomationOccurrence.automation_id == automation_id,
+            or_(AgentRun.state.not_in({"completed", "failed", "cancelled"}), pending),
+        )
+        if occurrence is not None:
+            query = query.where(AutomationOccurrence.id != occurrence.id)
+        return db.scalar(query.limit(1)) is not None
+
     def _record_occurrence_admission_error(
         self,
         occurrence_id: str,
         error: CoworkerError,
     ) -> dict:
         """Persist retryable capacity pressure without losing the occurrence."""
-        retryable = error.code == "active_agent_limit" and error.status_code == 429
+        retryable = (error.code, error.status_code) in {
+            ("active_agent_limit", 429), ("automation_admission_busy", 503),
+        }
+        skipped_reasons = {
+            "automation_admission_stale_revision": "stale_revision",
+            "automation_admission_not_active": "not_active",
+            "automation_admission_expired": "expired",
+            "automation_admission_kill_switch": "kill_switch",
+        }
+        skipped_reason = skipped_reasons.get(error.code)
         with self.sessions.begin() as db:
             occurrence = db.scalar(
                 select(AutomationOccurrence)
@@ -1210,6 +1248,16 @@ class AutomationRepository:
                     "reason": occurrence.reason,
                     "replayed": True,
                 }
+            if occurrence.state == "buffered" and error.code in {
+                "automation_admission_busy", "automation_admission_closed",
+            }:
+                # A concurrent admission may have already buffered this row.
+                # Guard contention does not promote or terminalize that buffer.
+                return {
+                    "occurrence_id": occurrence.id, "run_id": None,
+                    "state": occurrence.state, "reason": occurrence.reason,
+                    "replayed": True,
+                }
             if occurrence.state not in {"accepting", "buffered"}:
                 return {
                     "occurrence_id": occurrence.id,
@@ -1219,15 +1267,16 @@ class AutomationRepository:
                     "replayed": True,
                 }
 
-            state = "accepting" if retryable else "blocked"
+            state = "accepting" if retryable else "skipped" if skipped_reason else "blocked"
+            reason = skipped_reason or error.code
             occurrence.state = state
-            occurrence.reason = error.code[:80]
+            occurrence.reason = reason[:80]
             occurrence.updated_at = utcnow()
             return {
                 "occurrence_id": occurrence.id,
                 "run_id": None,
                 "state": state,
-                "reason": error.code,
+                "reason": reason,
                 "replayed": False,
             }
 
@@ -1382,6 +1431,7 @@ class AutomationRepository:
                     reason = reason or "email_not_relevant"
 
             due_at = aware(event.received_at) if event is not None else utcnow()
+            recovering = previous is not None
             if previous is None:
                 previous = AutomationOccurrence(
                     id=str(uuid4()), owner_id=automation.owner_id, automation_id=automation.id,
@@ -1393,14 +1443,7 @@ class AutomationRepository:
                 previous.state = "skipped"; previous.reason = reason; previous.updated_at = utcnow()
                 return {"occurrence_id": previous.id, "run_id": None, "state": "skipped", "reason": reason, "replayed": False}
 
-            active_run = db.scalar(select(AgentRun.id).join(
-                AutomationOccurrence, AutomationOccurrence.run_id == AgentRun.id,
-            ).where(
-                AutomationOccurrence.automation_id == automation.id,
-                AutomationOccurrence.id != previous.id,
-                AgentRun.state.not_in({"completed", "failed", "cancelled"}),
-            ).limit(1))
-            if active_run is not None:
+            if self._occurrence_overlap(db, automation.id, previous, recovering=recovering):
                 if automation.overlap_policy == "skip":
                     previous.state = "skipped"; previous.reason = "overlap"; previous.updated_at = utcnow()
                     return {"occurrence_id": previous.id, "run_id": None, "state": "skipped", "reason": "overlap", "replayed": False}
@@ -1472,6 +1515,7 @@ class AutomationRepository:
                 idempotency_key,
                 persistent_goal_id=goal_id,
                 persistent_goal_revision=goal_revision,
+                automation_occurrence_id=previous.id,
                 tool_allowlist=(
                     ["report.create", "email.draft"]
                     if run_profile == "email"
@@ -1756,6 +1800,7 @@ class AutomationRepository:
                 idempotency_key,
                 persistent_goal_id=goal_id,
                 persistent_goal_revision=goal_revision,
+                automation_occurrence_id=previous.id,
                 tool_allowlist=["meeting.prepare"],
                 connector_snapshot_ids=connector_snapshot_ids,
                 derived_goal=True,
@@ -1972,16 +2017,7 @@ class AutomationRepository:
                     "replayed": True,
                 }
 
-            active_query = select(AgentRun.id).join(
-                AutomationOccurrence, AutomationOccurrence.run_id == AgentRun.id,
-            ).where(
-                AutomationOccurrence.automation_id == automation.id,
-                AgentRun.state.not_in({"completed", "failed", "cancelled"}),
-            )
-            if occurrence is not None:
-                active_query = active_query.where(AutomationOccurrence.id != occurrence.id)
-            active_run = db.scalar(active_query.limit(1))
-            if active_run is not None:
+            if self._occurrence_overlap(db, automation.id, occurrence, recovering=True):
                 return {"state": "no_action", "reason": "overlap", "run_id": None}
 
             if occurrence is None:
@@ -2054,6 +2090,7 @@ class AutomationRepository:
                 idempotency_key,
                 persistent_goal_id=goal_id,
                 persistent_goal_revision=goal_revision,
+                automation_occurrence_id=occurrence_id,
                 tool_allowlist=["daily_plan.create"],
                 derived_goal=True,
             )
@@ -2309,6 +2346,7 @@ class AutomationRepository:
                         "occurrence_id": previous.id, "run_id": None, "state": previous.state,
                         "reason": previous.reason, "replayed": True,
                     }
+            recovering = previous is not None
             if previous is None:
                 previous = AutomationOccurrence(
                     id=str(uuid4()), owner_id=row.owner_id, automation_id=row.id, automation_revision=revision,
@@ -2395,17 +2433,10 @@ class AutomationRepository:
                       "external actions."
                 )
             proactive_tool_allowlist = list(row.tool_allowlist or []) if run_profile == "proactive" else []
-            active_run = db.scalar(select(AgentRun.id).join(
-                AutomationOccurrence, AutomationOccurrence.run_id == AgentRun.id,
-            ).where(
-                AutomationOccurrence.automation_id == row.id,
-                AutomationOccurrence.id != previous.id,
-                AgentRun.state.not_in({"completed", "failed", "cancelled"}),
-            ).limit(1))
             if reason:
                 previous.state = "skipped"; previous.reason = reason; previous.updated_at = utcnow()
                 return {"occurrence_id": previous.id, "run_id": None, "state": "skipped", "reason": reason, "replayed": False}
-            if active_run is not None:
+            if self._occurrence_overlap(db, row.id, previous, recovering=recovering):
                 if row.overlap_policy == "skip":
                     previous.state = "skipped"; previous.reason = "overlap"; previous.updated_at = utcnow()
                     return {"occurrence_id": previous.id, "run_id": None, "state": "skipped", "reason": "overlap", "replayed": False}
@@ -2435,6 +2466,7 @@ class AutomationRepository:
                 idempotency_key,
                 persistent_goal_id=goal_id,
                 persistent_goal_revision=goal_revision,
+                automation_occurrence_id=previous.id,
                 tool_allowlist=(
                     ["daily_plan.create"]
                     if run_profile == "briefing"
@@ -2610,25 +2642,31 @@ class AutomationRepository:
         """
         with self.sessions.begin() as db:
             now = utcnow()
-            rows = db.scalars(select(AutomationOccurrence).where(
-                or_(
-                    AutomationOccurrence.state == "buffered",
-                    and_(
-                        AutomationOccurrence.state == "accepting",
-                        AutomationOccurrence.updated_at < now - timedelta(seconds=30),
-                    ),
+            reclaimable = or_(
+                AutomationOccurrence.state == "buffered",
+                and_(
+                    AutomationOccurrence.state == "accepting",
+                    AutomationOccurrence.updated_at < now - timedelta(seconds=30),
                 ),
-            ).order_by(AutomationOccurrence.due_at).limit(limit).with_for_update(skip_locked=True)).all()
+            )
+            candidates = db.execute(select(
+                AutomationOccurrence.id, AutomationOccurrence.automation_id,
+            ).where(reclaimable).order_by(AutomationOccurrence.due_at).limit(limit)).all()
             result = []
-            for occurrence in rows:
-                active = db.scalar(select(AgentRun.id).join(
-                    AutomationOccurrence, AutomationOccurrence.run_id == AgentRun.id,
-                ).where(
-                    AutomationOccurrence.automation_id == occurrence.automation_id,
-                    AutomationOccurrence.id != occurrence.id,
-                    AgentRun.state.not_in({"completed", "failed", "cancelled"}),
-                ).limit(1))
-                if active is not None:
+            for occurrence_id, automation_id in candidates:
+                # Serialize a buffer promotion with direct admissions using
+                # their Automation -> Occurrence lock order. Recheck the
+                # eligibility predicate after acquiring both locks.
+                if db.scalar(select(Automation.id).where(
+                    Automation.id == automation_id,
+                ).with_for_update(skip_locked=True)) is None:
+                    continue
+                occurrence = db.scalar(select(AutomationOccurrence).where(
+                    AutomationOccurrence.id == occurrence_id, reclaimable,
+                ).with_for_update(skip_locked=True))
+                if occurrence is None or self._occurrence_overlap(
+                    db, automation_id, occurrence, recovering=occurrence.state == "accepting",
+                ):
                     continue
                 occurrence.state = "accepting"; occurrence.reason = None; occurrence.updated_at = now
                 result.append({

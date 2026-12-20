@@ -8,6 +8,8 @@ from datetime import timedelta, timezone
 from uuid import UUID, uuid4
 
 from sqlalchemy import func, or_, select
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import Session
 
 from .agent_limits import AGENT_MAX_TOOL_STEPS
 from .code_proposal_schemas import CodeComputeLimits, CodeInputVersion, CodeProposalEnvelope, CodeProposalHumanDecision, canonicalize_transport_code_proposal, verify_reviewed_code_identity
@@ -18,7 +20,7 @@ from .approval_boundary import assert_inert_proposal_payload
 from .config import Settings
 from .conversation_context import require_admitted_conversation_run_sources
 from .errors import CoworkerError
-from .models import Account, ActionProposal, AgentCodeProposal, AgentCodeReview, AgentCheckpoint, AgentDecision, AgentEvent, AgentOutbox, AgentRun, AgentStep, Artifact, AuditEvent, BrowserCommand, BrowserSession, Connection, ConnectorReadGrant, ConnectorSnapshot, DailyUsage, Document, DocumentVersion, ExternalAction, ModelAttempt, PersonalGoal, SandboxExecution, SandboxSession, Step, Task, ToolInvocation, ToolReceipt, Workspace, utcnow
+from .models import Account, ActionProposal, AgentCodeProposal, AgentCodeReview, AgentCheckpoint, AgentDecision, AgentEvent, AgentOutbox, AgentRun, AgentStep, Artifact, AuditEvent, Automation, AutomationOccurrence, BrowserCommand, BrowserSession, Connection, ConnectorReadGrant, ConnectorSnapshot, DailyUsage, Document, DocumentVersion, ExternalAction, ModelAttempt, PersonalGoal, SandboxExecution, SandboxSession, Step, Task, ToolInvocation, ToolReceipt, Workspace, utcnow
 from .project_scope import require_admitted_briefing_sources, validate_project_document_scope
 from .task_brief_schemas import MEMORY_BOUND_BRIEF_VERSION, TaskBrief
 from .repository import aware, iso, not_found
@@ -749,6 +751,48 @@ class AgentRepository:
                 )
             return self._dto(db, previous)
 
+    def _validate_automation_admission(
+        self, db: Session, owner: str, occurrence_id: str,
+        goal_id: str | None, goal_revision: int | None,
+    ) -> None:
+        automation_id = db.scalar(select(AutomationOccurrence.automation_id).where(
+            AutomationOccurrence.id == occurrence_id,
+            AutomationOccurrence.owner_id == owner,
+        ))
+        # AgentRun.create already holds Account. An admission/update may hold
+        # Automation and be requesting an Account FK key-share lock, so never
+        # wait on either automation row here. Roll the entire AgentRun/outbox
+        # transaction back and let the existing durable reclaimer retry.
+        try:
+            automation = db.scalar(select(Automation).where(
+                Automation.id == automation_id, Automation.owner_id == owner,
+            ).with_for_update(nowait=True))
+            occurrence = db.scalar(select(AutomationOccurrence).where(
+                AutomationOccurrence.id == occurrence_id,
+                AutomationOccurrence.automation_id == automation_id,
+                AutomationOccurrence.owner_id == owner,
+            ).with_for_update(nowait=True))
+        except OperationalError as error:
+            if getattr(error.orig, "sqlstate", None) != "55P03":
+                raise
+            raise CoworkerError(
+                "automation_admission_busy", "The reviewed schedule is changing. Retry admission.", 503,
+            ) from None
+        if automation is None or occurrence is None or occurrence.state != "accepting" or occurrence.run_id:
+            raise CoworkerError("automation_admission_closed", "This occurrence is no longer admissible.", 409)
+        if (
+            automation.revision != occurrence.automation_revision
+            or automation.goal_id != goal_id
+            or automation.goal_revision != goal_revision
+        ):
+            raise CoworkerError("automation_admission_stale_revision", "The reviewed schedule changed.", 409)
+        if automation.state != "active":
+            raise CoworkerError("automation_admission_not_active", "This automation is no longer active.", 409)
+        if automation.expires_at is not None and aware(automation.expires_at) <= utcnow():
+            raise CoworkerError("automation_admission_expired", "The reviewed schedule expired.", 409)
+        if not self.settings.automations_enabled:
+            raise CoworkerError("automation_admission_kill_switch", "Automations are disabled.", 409)
+
     def create(
         self,
         owner: str,
@@ -760,6 +804,7 @@ class AgentRepository:
         tool_allowlist: list[str] | None = None,
         connector_snapshot_ids: list[str] | None = None,
         derived_goal: bool = False,
+        automation_occurrence_id: str | None = None,
     ) -> tuple[dict, bool]:
         if not self.settings.agent_runtime_enabled:
             raise CoworkerError("agent_runtime_unavailable", "Agent runs are not enabled in this workspace yet.", 409)
@@ -816,6 +861,15 @@ class AgentRepository:
                 if previous.fingerprint != fingerprint:
                     raise CoworkerError("idempotency_conflict", "This request key belongs to a different agent goal.", 409)
                 return self._dto(db, previous), False
+
+            if automation_occurrence_id is not None:
+                # A new durable dispatch must still be authorized by the same
+                # reviewed automation revision at the run creation boundary.
+                # Existing idempotent rows above never create a new effect.
+                self._validate_automation_admission(
+                    db, owner, automation_occurrence_id,
+                    persistent_goal_id, persistent_goal_revision,
+                )
 
             active = db.scalar(select(func.count()).select_from(AgentRun).where(
                 AgentRun.owner_id == owner, AgentRun.state.in_(ACTIVE_RUN_STATES),

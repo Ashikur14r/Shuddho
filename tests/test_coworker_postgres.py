@@ -2538,6 +2538,66 @@ def test_weekly_briefing_parallel_retries_commit_one_goal_and_schedule(repositor
         assert outbox.delivered and outbox.desired_revision == cancelled["revision"]
 
 
+def test_automation_admission_lock_contention_retries_without_partial_run(repository, monkeypatch):
+    from services.coworker.agent_repository import AgentRepository
+    from services.coworker.automation_repository import AutomationRepository
+    from services.coworker.automation_schemas import AutomationCreate
+    from services.coworker.goal_repository import GoalRepository
+    from services.coworker.goal_schemas import GoalCreate
+    from services.coworker.models import AgentOutbox, AgentRun, Automation, AutomationOccurrence
+    from services.coworker.notification_repository import NotificationRepository
+
+    settings = replace(repository.settings, automations_enabled=True,
+                       personal_goals_enabled=True, agent_runtime_enabled=True)
+    agent = AgentRepository(repository.sessions, settings)
+    schedules = AutomationRepository(
+        repository.sessions, settings, agent, NotificationRepository(repository.sessions, settings),
+    )
+    user = owner(repository)
+    goal, _ = GoalRepository(repository.sessions, settings).create(
+        user, GoalCreate(objective="Prepare a private report."), "contention-goal",
+    )
+    automation, _ = schedules.create(user, AutomationCreate(
+        goal_id=goal["id"], goal_revision=goal["revision"],
+        schedule={"kind": "daily", "hour": 8, "minute": 0, "weekdays": []},
+    ), "contention-automation")
+    due = utcnow().replace(microsecond=0)
+    create = agent.create
+
+    def create_while_automation_locked(*args, **kwargs):
+        # Existing admission can hold Automation and need an Account FK lock;
+        # the AgentRun creation transaction owns Account already. It must
+        # return retryable contention, rather than wait for the Automation row.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with repository.sessions.begin() as db:
+                db.scalar(select(Automation).where(
+                    Automation.id == automation["id"],
+                ).with_for_update())
+                return pool.submit(create, *args, **kwargs).result(timeout=15)
+
+    monkeypatch.setattr(agent, "create", create_while_automation_locked)
+    pending = schedules.accept_occurrence(automation["id"], automation["revision"], due)
+    assert pending["state"] == "accepting"
+    assert pending["reason"] == "automation_admission_busy" and pending["run_id"] is None
+    with repository.sessions.begin() as db:
+        assert db.scalar(select(func.count()).select_from(AgentRun).where(AgentRun.owner_id == user)) == 0
+        db.get(AutomationOccurrence, pending["occurrence_id"]).updated_at = utcnow() - timedelta(seconds=31)
+
+    monkeypatch.setattr(agent, "create", create)
+    reclaimed = [item for item in schedules.claim_buffered_occurrences() if item["automation_id"] == automation["id"]]
+    assert len(reclaimed) == 1
+    admitted = schedules.accept_occurrence(automation["id"], automation["revision"], due)
+    assert admitted["state"] == "accepted" and admitted["occurrence_id"] == pending["occurrence_id"]
+    with repository.sessions() as db:
+        assert db.scalar(select(func.count()).select_from(AgentRun).where(AgentRun.owner_id == user)) == 1
+        assert db.get(AgentOutbox, admitted["run_id"]) is not None
+    agent.delivered(admitted["run_id"])
+    with repository.sessions.begin() as db:
+        db.get(AgentRun, admitted["run_id"]).state = "cancelled"
+    cancelled = schedules.cancel(user, automation["id"], automation["revision"])
+    schedules.reconciliation_applied(automation["id"], cancelled["revision"], enabled=False)
+
+
 def test_weekly_completion_serializes_with_occurrence_publication(repository, monkeypatch):
     """A worker cannot complete in the gap after admission checks the run but before it commits."""
     from services.coworker.agent_repository import AgentRepository

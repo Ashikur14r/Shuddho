@@ -492,6 +492,88 @@ def test_occurrence_dedupes_to_one_bounded_run_and_one_notification(automation_c
     assert read.status_code == 200 and read.json()["state"] == "read"
 
 
+@pytest.mark.parametrize("policy", ["skip", "buffer_one"])
+def test_distinct_scheduled_occurrence_respects_inflight_admission(
+    automation_client, automation_container, monkeypatch, policy,
+):
+    client, headers = automation_client
+    auth = headers()
+    _, automation = create_goal_and_automation(client, auth)
+    if policy == "buffer_one":
+        reviewed = client.patch(f'/api/v1/automations/{automation["id"]}', headers=auth, json={
+            "expected_revision": automation["revision"], "overlap_policy": policy,
+        })
+        assert reviewed.status_code == 200, reviewed.text
+        automation = reviewed.json()
+    schedules = automation_container.automations
+    due = utcnow().replace(microsecond=0)
+    original_create = schedules.agent.create
+    overlapping = []
+
+    def create_with_interleaved_occurrence(*args, **kwargs):
+        # Deterministic interleaving of two distinct occurrence transactions:
+        # the first admission has committed its reservation, but has not yet
+        # committed or linked an Agent run. The second can enter that gap.
+        if not overlapping:
+            overlapping.append(None)
+            overlapping[0] = schedules.accept_occurrence(
+                automation["id"], automation["revision"], due + timedelta(seconds=1),
+            )
+            # A buffer may not be promoted while A still owns its accepting slot.
+            if policy == "buffer_one":
+                assert schedules.claim_buffered_occurrences() == []
+        return original_create(*args, **kwargs)
+
+    monkeypatch.setattr(schedules.agent, "create", create_with_interleaved_occurrence)
+    first = schedules.accept_occurrence(automation["id"], automation["revision"], due)
+    assert first["state"] == "accepted"
+    assert overlapping[0]["state"] == ("buffered" if policy == "buffer_one" else "skipped")
+    assert overlapping[0]["reason"] == "overlap"
+    with automation_container.repository.sessions() as db:
+        assert db.scalar(select(func.count()).select_from(AgentRun).where(
+            AgentRun.goal_id == automation["goal_id"],
+        )) == 1
+
+
+@pytest.mark.parametrize("change", ["pause", "revise"])
+def test_scheduled_admission_revalidates_automation_before_agent_run_commit(
+    automation_client, automation_container, monkeypatch, change,
+):
+    client, headers = automation_client
+    auth = headers()
+    _, automation = create_goal_and_automation(client, auth)
+    schedules = automation_container.automations
+    due = utcnow().replace(microsecond=0)
+    original_create = schedules.agent.create
+
+    def create_after_automation_change(*args, **kwargs):
+        # The original scheduled admission transaction already committed its
+        # accepting occurrence, but no Agent run or dispatch outbox exists yet.
+        url = f'/api/v1/automations/{automation["id"]}'
+        if change == "pause":
+            response = client.post(url + "/pause", headers=auth,
+                                   json={"expected_revision": automation["revision"]})
+        else:
+            response = client.patch(url, headers=auth, json={
+                "expected_revision": automation["revision"], "output_language": "es",
+            })
+        assert response.status_code == 200, response.text
+        assert response.json()["revision"] == automation["revision"] + 1
+        return original_create(*args, **kwargs)
+
+    monkeypatch.setattr(schedules.agent, "create", create_after_automation_change)
+    result = schedules.accept_occurrence(automation["id"], automation["revision"], due)
+    assert result["state"] == "skipped" and result["reason"] == "stale_revision"
+    assert result["run_id"] is None
+    with automation_container.repository.sessions() as db:
+        assert db.scalar(select(func.count()).select_from(AgentRun).where(
+            AgentRun.goal_id == automation["goal_id"],
+        )) == 0
+        assert db.scalar(select(func.count()).select_from(Notification).where(
+            Notification.automation_id == automation["id"],
+        )) == 0
+
+
 def test_briefing_occurrence_emits_one_completion_notification_only(
     automation_client,
     automation_container,
