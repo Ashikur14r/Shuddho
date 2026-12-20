@@ -1,5 +1,5 @@
 from __future__ import annotations
-import argparse, asyncio, hashlib, json, math, os, unicodedata
+import argparse, asyncio, hashlib, json, math, os, re, unicodedata
 from datetime import datetime, timezone
 from dataclasses import replace
 from pathlib import Path
@@ -21,13 +21,41 @@ def sha256_file(path):
 KEYS={"id","skill_id","language","instruction","sources","required_terms","forbidden_terms","required_source_ids","missing_information","empty_paths","expected_task_type","draft"}
 
 def norm(v): return unicodedata.normalize("NFKC",v).casefold()
+
+
+def required_term_present(term: str, text: str) -> bool:
+    """Match the existing literal rubric without accepting partial numbers."""
+    term = norm(term)
+    if not term:
+        return False
+    pattern = re.escape(term)
+    # Decimal/grouping separators (including spaces after NFKC), signs and
+    # scientific notation must not turn part of a larger quantity into a fact.
+    # Python's Unicode digit class also covers Bangla/Arabic digits.
+    separators = r"[., \u066b\u066c]"
+    if term[0].isdecimal():
+        pattern = (
+            rf"(?<!\d)(?<!\d{separators})(?<![.\u066b−-])"
+            rf"(?<!\de)(?<!\de[+−-]){pattern}"
+        )
+    if term[-1].isdecimal():
+        pattern += rf"(?!\d|{separators}\d|e[+−-]?\d)"
+    return re.search(pattern, text) is not None
+
+
 def strings(v):
     if isinstance(v, str):
         return [v]
     if isinstance(v, bool) or v is None:
         return []
-    if isinstance(v, (int, float)):
-        return [format(v, "g")] if math.isfinite(v) else []
+    if isinstance(v, int):
+        return [str(v)]
+    if isinstance(v, float):
+        if not math.isfinite(v):
+            return []
+        # Do not round a wrong quantity into a required literal. Preserve
+        # compatibility with integral spreadsheet cells represented as floats.
+        return [str(int(v)) if v.is_integer() else str(v)]
     if isinstance(v, dict):
         return sum((strings(item) for item in v.values()), [])
     if isinstance(v, list):
@@ -88,7 +116,7 @@ def score(case,draft_value):
         except (ValueError,TypeError,KeyError):
             r["checks"]["citation_validation"]=False
     text=norm("\n".join(authored_strings(p)))
-    missing=[x for x in case["required_terms"] if norm(x) not in text]
+    missing=[x for x in case["required_terms"] if not required_term_present(x,text)]
     forbidden=[x for x in case["forbidden_terms"] if norm(x) in text]
     r["missing_required_terms"]=missing; r["found_forbidden_terms"]=forbidden
     r["facts_matched"]=r["facts_total"]-len(missing)

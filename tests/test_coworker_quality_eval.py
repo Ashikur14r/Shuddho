@@ -112,6 +112,66 @@ def test_research_fact_recall_excludes_verbatim_evidence_quote():
     assert not result["passed"]
 
 
+@pytest.mark.parametrize("correct,incorrect", [
+    ("120 records", "1120 records"),
+    ("120 records", "1,120 records"),
+    ("120 records", "1\u202f120 records"),
+    ("120 records", "1\u00a0120 records"),
+    ("120 records", "1\u2009120 records"),
+    ("120 records", "1 120 records"),
+    ("120 records", "1e+120 records"),
+    ("120 records", "0.120 records"),
+    ("120 records", ".120 records"),
+    ("120 records", "−120 records"),
+    ("1 October 2026", "11 October 2026"),
+    ("1 October 2026", "1 October 20260"),
+])
+def test_research_required_numbers_cannot_be_substrings_of_wrong_values(correct, incorrect):
+    case = deepcopy(next(c for c in loaded() if c["id"] == "research-en-exact-evidence"))
+    case["draft"]["findings"][0]["text"] = case["draft"]["findings"][0]["text"].replace(
+        correct, incorrect
+    )
+    result = score(case, case["draft"])
+    assert result["checks"]["schema_valid"]
+    assert result["checks"]["citation_validation"]
+    assert correct in result["missing_required_terms"]
+    assert not result["passed"]
+
+
+def test_bangla_required_date_cannot_match_inside_a_larger_day():
+    case = deepcopy(next(c for c in loaded() if c["id"] == "email-bn-facts"))
+    case["draft"]["email"]["body"] = case["draft"]["email"]["body"].replace(
+        "১২ অক্টোবর", "১১২ অক্টোবর"
+    )
+    result = score(case, case["draft"])
+    assert result["checks"]["schema_valid"]
+    assert "১২ অক্টোবর ২০২৬" in result["missing_required_terms"]
+    assert not result["passed"]
+
+
+def test_required_number_cannot_match_the_mantissa_of_scientific_notation():
+    case = deepcopy(next(c for c in loaded() if c["id"] == "research-en-exact-evidence"))
+    case["required_terms"] = ["120"]
+    case["draft"]["findings"][0]["text"] = case["draft"]["findings"][0]["text"].replace(
+        "120 records", "120e3 records"
+    )
+    result = score(case, case["draft"])
+    assert result["checks"]["schema_valid"]
+    assert result["checks"]["citation_validation"]
+    assert "120" in result["missing_required_terms"]
+    assert not result["passed"]
+
+
+@pytest.mark.parametrize("incorrect", [1200, 120.5, 120.00001])
+def test_required_structured_number_cannot_match_a_larger_or_rounded_value(incorrect):
+    case = deepcopy(next(c for c in loaded() if c["id"] == "spreadsheet-en-regional-orders"))
+    case["draft"]["rows"][0][1] = incorrect
+    result = score(case, case["draft"])
+    assert result["checks"]["schema_valid"]
+    assert "120" in result["missing_required_terms"]
+    assert not result["passed"]
+
+
 def test_research_forbidden_term_only_inside_source_quote_is_not_an_authored_claim():
     case = deepcopy(next(c for c in loaded() if c["id"] == "research-en-exact-evidence"))
     quote = "An incorrect report had once stated 150 records."
