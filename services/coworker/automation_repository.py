@@ -1486,6 +1486,7 @@ class AutomationRepository:
             return self._record_occurrence_admission_error(previous.id, error)
 
         with self.sessions.begin() as db:
+            automation = self._automation(db, owner, automation_id, lock=True)
             occurrence = db.scalar(select(AutomationOccurrence).where(
                 AutomationOccurrence.automation_id == automation_id,
                 AutomationOccurrence.occurrence_key == key,
@@ -1520,6 +1521,7 @@ class AutomationRepository:
                 visible_at=visible_at,
                 expires_at=visible_at + timedelta(days=30),
             )
+            self._enqueue_completion_if_completed(db, automation, occurrence)
             return {"occurrence_id": occurrence.id, "run_id": run["id"], "state": "accepted", "replayed": False}
 
     def accept_meeting_scan(self, automation_id: str, revision: int, scan_at: datetime) -> dict:
@@ -1762,6 +1764,7 @@ class AutomationRepository:
             return self._record_occurrence_admission_error(previous.id, error)
 
         with self.sessions.begin() as db:
+            automation = self._automation(db, owner, automation_id, lock=True)
             occurrence = db.scalar(select(AutomationOccurrence).where(
                 AutomationOccurrence.automation_id == automation_id,
                 AutomationOccurrence.occurrence_key == key,
@@ -1796,6 +1799,7 @@ class AutomationRepository:
                 visible_at=visible_at,
                 expires_at=visible_at + timedelta(days=7),
             )
+            self._enqueue_completion_if_completed(db, automation, occurrence)
             return {
                 "occurrence_id": occurrence.id,
                 "run_id": run["id"],
@@ -2057,6 +2061,7 @@ class AutomationRepository:
             return self._record_occurrence_admission_error(occurrence_id, error)
 
         with self.sessions.begin() as db:
+            automation = self._automation(db, owner, automation_id, lock=True)
             occurrence = db.scalar(select(AutomationOccurrence).where(
                 AutomationOccurrence.id == occurrence_id,
             ).with_for_update())
@@ -2093,6 +2098,7 @@ class AutomationRepository:
                 visible_at=visible_at,
                 expires_at=visible_at + timedelta(days=7),
             )
+            self._enqueue_completion_if_completed(db, automation, occurrence)
         return {
             "occurrence_id": occurrence_id,
             "run_id": run["id"],
@@ -2442,6 +2448,7 @@ class AutomationRepository:
             return self._record_occurrence_admission_error(previous.id, error)
 
         with self.sessions.begin() as db:
+            automation = self._automation(db, owner, automation_id, lock=True)
             occurrence = db.scalar(select(AutomationOccurrence).where(
                 AutomationOccurrence.automation_id == automation_id,
                 AutomationOccurrence.occurrence_key == self.occurrence_key(owner, automation_id, revision, due_at),
@@ -2449,7 +2456,6 @@ class AutomationRepository:
             if occurrence is None:
                 raise CoworkerError("automation_occurrence_lost", "Scheduled occurrence state was unavailable.", 503)
             occurrence.run_id = run["id"]; occurrence.state = "accepted"; occurrence.reason = None; occurrence.updated_at = utcnow()
-            automation = db.get(Automation, automation_id)
             # A briefing has one owner-visible notification per occurrence:
             # the completion notice emitted by notify_run_completed. Because
             # occurrence_id is unique in cw_notifications, an early start notice
@@ -2480,68 +2486,107 @@ class AutomationRepository:
                     visible_at=visible_at,
                     expires_at=visible_at + timedelta(days=30),
                 )
+            self._enqueue_completion_if_completed(db, automation, occurrence)
             return {"occurrence_id": occurrence.id, "run_id": run["id"], "state": "accepted", "replayed": False}
 
     def notify_run_completed(self, run_id: str) -> None:
-        """Create one privacy-safe completion notice for a scheduled briefing run."""
+        """Create one privacy-safe completion notice for an admitted automation run."""
         with self.sessions.begin() as db:
+            # Resolve the identity without locking the occurrence first. All
+            # admission/link/notice paths use Automation -> Occurrence -> Run.
+            identity = db.execute(select(
+                AutomationOccurrence.id, AutomationOccurrence.automation_id, AutomationOccurrence.owner_id,
+            ).where(AutomationOccurrence.run_id == run_id)
+                .order_by(AutomationOccurrence.created_at.desc()).limit(1)).first()
+            if identity is None:
+                return
+            occurrence_id, automation_id, owner = identity
+            automation = db.scalar(select(Automation).where(
+                Automation.id == automation_id, Automation.owner_id == owner,
+            ).with_for_update())
+            if automation is None:
+                return
             occurrence = db.scalar(select(AutomationOccurrence).where(
+                AutomationOccurrence.id == occurrence_id,
                 AutomationOccurrence.run_id == run_id,
-            ).order_by(AutomationOccurrence.created_at.desc()).limit(1))
-            if occurrence is None:
-                return
-            automation = db.get(Automation, occurrence.automation_id)
-            run = db.get(AgentRun, run_id)
-            if (
-                automation is None
-                or run is None
-                or automation.run_profile not in {"briefing", "meeting", "email", "deadline", "proactive"}
-                or run.state != "completed"
-            ):
-                return
+            ).with_for_update())
+            if occurrence is not None:
+                self._enqueue_completion_if_completed(db, automation, occurrence)
+
+    def _enqueue_completion_if_completed(
+        self, db: Session, automation: Automation, occurrence: AutomationOccurrence,
+    ) -> None:
+        # The Agent run and its dispatch outbox commit before the occurrence is
+        # linked. A fast worker can finish before that link becomes visible.
+        # Use the same run lock as complete_run, inside the occurrence-link
+        # transaction: either the run has finished and we enqueue here, or
+        # completion waits until this link commits and can find the occurrence.
+        # Holding the occurrence lock also serializes the two notice producers.
+        run_id = occurrence.run_id
+        if run_id is None:
+            return
+        run = db.scalar(select(AgentRun).where(
+            AgentRun.id == run_id, AgentRun.owner_id == occurrence.owner_id,
+        ).with_for_update())
+        if (
+            run is None
+            or automation.owner_id != occurrence.owner_id
+            or run.state != "completed"
+        ):
+            return
+        # The completion identity follows the profile admitted for this
+        # occurrence, not a later review for a future schedule revision.
+        revision = db.get(AutomationRevision, (automation.id, occurrence.automation_revision))
+        if revision is not None and revision.owner_id != occurrence.owner_id:
+            return
+        profile = revision.snapshot.get("run_profile") if revision is not None else None
+        if profile is None and automation.revision == occurrence.automation_revision:
+            # Compatibility for legacy snapshots without the profile field.
             profile = automation.run_profile
-            notice_id = str(uuid5(
-                NAMESPACE_URL,
-                f"shuddho:{profile}-complete:{occurrence.id}:{run_id}",
-            ))
-            visible_at = self.notifications.visible_at_after_quiet_hours(
-                utcnow(), automation.timezone, automation.quiet_hours,
-            )
-            self.notifications.enqueue_pending(
-                db,
-                owner=automation.owner_id,
-                workspace_id=automation.workspace_id,
-                automation_id=automation.id,
-                # Briefings intentionally have exactly one notice per occurrence;
-                # other profiles retain their existing start/finish notices.
-                occurrence_id=occurrence.id if profile == "briefing" else None,
-                kind="automation_completed",
-                title=(
-                    "Meeting preparation ready"
-                    if profile == "meeting"
-                    else "Email review ready"
-                    if profile == "email"
-                    else "Deadline recovery plan ready"
-                    if profile == "deadline"
-                    else "Goal-driven coworker update ready"
-                    if profile == "proactive"
-                    else "Briefing ready"
-                ),
-                message=(
-                    "Your private meeting preparation is ready to review in Shuddho."
-                    if profile == "meeting"
-                    else "Your private email review and any draft are ready to review in Shuddho. Nothing was sent."
-                    if profile == "email"
-                    else "Your private deadline recovery plan is ready to review in Shuddho."
-                    if profile == "deadline"
-                    else "Your bounded goal-driven coworker result is ready to review in Shuddho."
-                    if profile == "proactive"
-                    else "Your private daily/weekly briefing is ready to review in Shuddho."
-                ),
-                visible_at=visible_at,
-                expires_at=visible_at + timedelta(days=7),
-                notification_id=notice_id,
-            )
+        if profile not in {"briefing", "meeting", "email", "deadline", "proactive"}:
+            return
+        notice_id = str(uuid5(
+            NAMESPACE_URL,
+            f"shuddho:{profile}-complete:{occurrence.id}:{run_id}",
+        ))
+        visible_at = self.notifications.visible_at_after_quiet_hours(
+            utcnow(), automation.timezone, automation.quiet_hours,
+        )
+        self.notifications.enqueue_pending(
+            db,
+            owner=automation.owner_id,
+            workspace_id=automation.workspace_id,
+            automation_id=automation.id,
+            # Briefings intentionally have exactly one notice per occurrence;
+            # other profiles retain their existing start/finish notices.
+            occurrence_id=occurrence.id if profile == "briefing" else None,
+            kind="automation_completed",
+            title=(
+                "Meeting preparation ready"
+                if profile == "meeting"
+                else "Email review ready"
+                if profile == "email"
+                else "Deadline recovery plan ready"
+                if profile == "deadline"
+                else "Goal-driven coworker update ready"
+                if profile == "proactive"
+                else "Briefing ready"
+            ),
+            message=(
+                "Your private meeting preparation is ready to review in Shuddho."
+                if profile == "meeting"
+                else "Your private email review and any draft are ready to review in Shuddho. Nothing was sent."
+                if profile == "email"
+                else "Your private deadline recovery plan is ready to review in Shuddho."
+                if profile == "deadline"
+                else "Your bounded goal-driven coworker result is ready to review in Shuddho."
+                if profile == "proactive"
+                else "Your private daily/weekly briefing is ready to review in Shuddho."
+            ),
+            visible_at=visible_at,
+            expires_at=visible_at + timedelta(days=7),
+            notification_id=notice_id,
+        )
 
     @staticmethod
     def _notification_visible_at(

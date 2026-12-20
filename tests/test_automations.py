@@ -3628,3 +3628,217 @@ def test_atomic_weekly_calendar_needs_completed_sync_and_unexpired_subscription(
     before = _weekly_counts(automation_container)
     assert client.post(WEEKLY_BRIEFING_URL, headers=auth, json=request).status_code == 409
     assert _weekly_counts(automation_container) == before
+
+
+@pytest.mark.parametrize("lose_admission_response", [False, True])
+def test_briefing_recovers_completion_before_occurrence_link(
+    automation_client, automation_container, monkeypatch, lose_admission_response,
+):
+    """The Agent outbox may dispatch and finish before schedule admission is linked."""
+    client, headers = automation_client
+    auth = headers()
+    _enable_briefings(automation_container)
+    goal, _, _, _ = create_project_document_goal(
+        client, auth, automation_container, key="early-completion-goal",
+    )
+    response = client.post(
+        "/api/v1/automations",
+        headers=auth | {"Idempotency-Key": "early-completion-automation"},
+        json=briefing_automation_payload(goal),
+    )
+    assert response.status_code == 201, response.text
+    automation = response.json()
+    due = utcnow().replace(microsecond=0)
+    repo = automation_container.automations
+    create = repo.agent.create
+    with monkeypatch.context() as patch:
+        def complete_before_link(*args, **kwargs):
+            run, created = create(*args, **kwargs)
+            assert created
+            with automation_container.repository.sessions.begin() as db:
+                assert db.scalar(select(AutomationOccurrence.run_id).where(
+                    AutomationOccurrence.automation_id == automation["id"],
+                )) is None
+                db.get(AgentRun, run["id"]).state = "completed"
+            repo.notify_run_completed(run["id"])
+            if lose_admission_response:
+                raise RuntimeError("simulated lost admission response")
+            return run, created
+
+        patch.setattr(repo.agent, "create", complete_before_link)
+        if lose_admission_response:
+            with pytest.raises(RuntimeError, match="lost admission response"):
+                repo.accept_occurrence(automation["id"], 1, due)
+        else:
+            repo.accept_occurrence(automation["id"], 1, due)
+
+    restarted = Container.create(automation_container.settings)
+    try:
+        recovered = restarted.automations.accept_occurrence(automation["id"], 1, due)
+        assert recovered["state"] == "accepted"
+        with restarted.repository.sessions() as db:
+            occurrences = db.scalars(select(AutomationOccurrence).where(
+                AutomationOccurrence.automation_id == automation["id"],
+            )).all()
+            assert len(occurrences) == 1
+            runs = db.scalars(select(AgentRun).where(AgentRun.goal_id == goal["id"])).all()
+            assert len(runs) == 1 and runs[0].id == recovered["run_id"]
+            notices = db.scalars(select(Notification).where(
+                Notification.occurrence_id == recovered["occurrence_id"],
+            )).all()
+            assert len(notices) == 1
+            assert notices[0].kind == "automation_completed"
+            notice_id = notices[0].id
+            assert db.get(NotificationOutbox, notice_id) is not None
+            assert db.scalar(select(func.count()).select_from(ExternalAction)) == 0
+        restarted.automations.notify_run_completed(recovered["run_id"])
+        with restarted.repository.sessions() as db:
+            assert db.scalar(select(func.count()).select_from(Notification).where(
+                Notification.automation_id == automation["id"],
+            )) == 1
+    finally:
+        restarted.repository.sessions.kw["bind"].dispose()
+
+
+@pytest.mark.parametrize("change", ["expired", "deferred"])
+def test_notification_time_boundary_rechecked_at_delivery(
+    automation_client, automation_container, change,
+):
+    client, headers = automation_client
+    auth = headers()
+    _, automation = create_goal_and_automation(client, auth)
+    result = automation_container.automations.accept_occurrence(
+        automation["id"], 1, utcnow().replace(microsecond=0),
+    )
+    assert result["state"] == "accepted"
+    claimed = automation_container.notifications.claim_notifications()
+    assert len(claimed) == 1
+    notice_id = claimed[0]
+    with automation_container.repository.sessions.begin() as db:
+        row = db.get(Notification, notice_id)
+        if change == "expired":
+            row.expires_at = utcnow() - timedelta(seconds=1)
+        else:
+            row.visible_at = utcnow() + timedelta(hours=1)
+    automation_container.notifications.deliver_notification(notice_id)
+    with automation_container.repository.sessions() as db:
+        row = db.get(Notification, notice_id)
+        outbox = db.get(NotificationOutbox, notice_id)
+        assert row.state == ("suppressed" if change == "expired" else "pending")
+        assert outbox.delivered is (change == "expired")
+        assert outbox.lease_until is None
+        assert db.scalar(select(func.count()).select_from(BrowserPushDelivery)) == 0
+    assert client.get("/api/v1/notifications", headers=auth).json()["notifications"] == []
+
+
+@pytest.mark.parametrize("when", ["before_claim", "after_claim"])
+def test_browser_push_rechecks_kind_opt_out(automation_client, automation_container, when):
+    client, headers = automation_client
+    auth = headers()
+    repo = automation_container.notifications
+    settings = replace(
+        repo.settings,
+        browser_push_enabled=True,
+        web_push_vapid_private_key=b64url_encode((1).to_bytes(32, "big")),
+        web_push_vapid_subject="mailto:ops@example.test",
+        web_push_encryption_key=b64url_encode(b"6" * 32),
+    )
+    sent = []
+
+    class Response:
+        status_code = 201
+
+    def requester(*args, **kwargs):
+        sent.append((args, kwargs))
+        return Response()
+
+    repo.settings = settings
+    repo.web_push_sender = WebPushSender(settings, requester=requester)
+    repo.web_push_vault = WebPushSubscriptionVault(settings)
+    public_key = ec.generate_private_key(ec.SECP256R1()).public_key().public_bytes(
+        serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint,
+    )
+    assert client.put("/api/v1/browser-push/subscriptions", headers=auth, json={
+        "endpoint": "https://fcm.googleapis.com/fcm/send/kind-opt-out-device",
+        "p256dh": b64url_encode(public_key),
+        "auth": b64url_encode(b"a" * 16),
+        "expiration_time": None,
+    }).status_code == 200
+    preferences = {
+        "in_app_enabled": True, "automation_updates_enabled": True, "browser_push_enabled": True,
+    }
+    assert client.put("/api/v1/notification-preferences", headers=auth, json=preferences).status_code == 200
+    _, automation = create_goal_and_automation(client, auth)
+    accepted = automation_container.automations.accept_occurrence(
+        automation["id"], 1, utcnow().replace(microsecond=0),
+    )
+    assert accepted["state"] == "accepted"
+    claimed = repo.claim_notifications()
+    assert len(claimed) == 1
+    repo.deliver_notification(claimed[0])
+    if when == "after_claim":
+        claimed_push = repo.claim_browser_push_deliveries()
+        assert len(claimed_push) == 1
+    assert client.put("/api/v1/notification-preferences", headers=auth, json={
+        **preferences, "automation_updates_enabled": False,
+    }).status_code == 200
+    if when == "before_claim":
+        assert repo.claim_browser_push_deliveries() == []
+    else:
+        repo.deliver_browser_push(claimed_push[0])
+    with automation_container.repository.sessions() as db:
+        push = db.scalar(select(BrowserPushDelivery))
+        assert push.state == "suppressed"
+        assert push.lease_until is None
+    assert sent == []
+
+
+@pytest.mark.parametrize("revise_before_completion", [False, True])
+def test_briefing_completion_replay_uses_admitted_profile(
+    automation_client, automation_container, revise_before_completion,
+):
+    """An approved future profile update must not rename an existing completion."""
+    client, headers = automation_client
+    auth = headers()
+    _enable_briefings(automation_container)
+    goal, _, _, _ = create_project_document_goal(
+        client, auth, automation_container, key="completion-profile-change-goal",
+    )
+    response = client.post(
+        "/api/v1/automations",
+        headers=auth | {"Idempotency-Key": "completion-profile-change"},
+        json=briefing_automation_payload(goal),
+    )
+    assert response.status_code == 201, response.text
+    automation = response.json()
+    repository = automation_container.automations
+    accepted = repository.accept_occurrence(
+        automation["id"], automation["revision"], utcnow().replace(microsecond=0),
+    )
+    assert accepted["state"] == "accepted"
+
+    def complete():
+        with automation_container.repository.sessions.begin() as db:
+            db.get(AgentRun, accepted["run_id"]).state = "completed"
+        repository.notify_run_completed(accepted["run_id"])
+
+    if not revise_before_completion:
+        complete()
+    changed = client.patch(
+        f'/api/v1/automations/{automation["id"]}', headers=auth,
+        json={"expected_revision": automation["revision"], "run_profile": "proactive",
+              "tool_allowlist": ["daily_plan.create"]},
+    )
+    assert changed.status_code == 200, changed.text
+    assert changed.json()["run_profile"] == "proactive"
+    if revise_before_completion:
+        complete()
+    repository.notify_run_completed(accepted["run_id"])
+    with automation_container.repository.sessions() as db:
+        notices = db.scalars(select(Notification).where(
+            Notification.automation_id == automation["id"],
+        )).all()
+        assert len(notices) == 1
+        assert notices[0].occurrence_id == accepted["occurrence_id"]
+        assert notices[0].kind == "automation_completed"
+        assert notices[0].title == "Briefing ready"

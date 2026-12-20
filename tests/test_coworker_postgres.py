@@ -2538,6 +2538,129 @@ def test_weekly_briefing_parallel_retries_commit_one_goal_and_schedule(repositor
         assert outbox.delivered and outbox.desired_revision == cancelled["revision"]
 
 
+def test_weekly_completion_serializes_with_occurrence_publication(repository, monkeypatch):
+    """A worker cannot complete in the gap after admission checks the run but before it commits."""
+    from services.coworker.agent_repository import AgentRepository
+    from services.coworker.automation_repository import AutomationRepository
+    from services.coworker.automation_schemas import WeeklyBriefingCreate
+    from services.coworker.goal_repository import GoalRepository
+    from services.coworker.models import (
+        AgentRun, AutomationOccurrence, Document, DocumentVersion, Notification,
+        NotificationOutbox, ProjectResource, Workspace,
+    )
+    from services.coworker.notification_repository import NotificationRepository
+
+    settings = replace(
+        repository.settings, automations_enabled=True, personal_goals_enabled=True,
+        agent_runtime_enabled=True, intelligent_planner_enabled=True, agent_runtime_v3_enabled=True,
+        work_services_enabled=True, context_retrieval_enabled=True,
+    )
+    settings.validate()
+    agent = AgentRepository(repository.sessions, settings)
+    notifications = NotificationRepository(repository.sessions, settings)
+    schedules = AutomationRepository(repository.sessions, settings, agent, notifications)
+    goals = GoalRepository(repository.sessions, settings)
+    user = owner(repository)
+    project, doc = str(uuid4()), str(uuid4())
+    with repository.sessions.begin() as db:
+        workspace = db.scalar(select(Workspace.id).where(Workspace.owner_id == user))
+        db.add(Project(id=project, owner_id=user, name="Completion contention",
+                       idempotency_key="completion-project", fingerprint="b" * 64))
+        db.add(Document(id=doc, owner_id=user, workspace_id=workspace, filename="plan.txt"))
+        db.flush()
+        db.add(ProjectResource(project_id=project, owner_id=user, resource_type="document", resource_id=doc))
+        db.add(DocumentVersion(id=str(uuid4()), document_id=doc, owner_id=user, kind="txt",
+                               state="uploaded", object_key="completion/" + doc, sha256="f" * 64,
+                               byte_size=2, expires_at=utcnow() + timedelta(days=30)))
+    review = WeeklyBriefingCreate(
+        project_id=project, document_ids=[doc], objective="Prepare a private report.",
+        first_due_at=(utcnow() + timedelta(days=1)).replace(second=0, microsecond=0), output_language="es",
+    )
+    automation, _ = schedules.create_weekly_briefing(goals, user, review, "completion-message")
+    due = utcnow().replace(microsecond=0)
+    engine = repository.sessions.kw["bind"]
+    run_created, link_locked, release_link, worker_attempted = Event(), Event(), Event(), Event()
+    identity = {}
+    create = agent.create
+
+    def record_committed_run(*args, **kwargs):
+        run, created = create(*args, **kwargs)
+        identity["run_id"] = run["id"]
+        run_created.set()
+        return run, created
+
+    monkeypatch.setattr(agent, "create", record_committed_run)
+
+    def publish():
+        identity["admission_thread"] = get_ident()
+        return schedules.accept_occurrence(automation["id"], automation["revision"], due)
+
+    def complete():
+        identity["worker_thread"] = get_ident()
+        with repository.sessions.begin() as db:
+            identity["worker_pid"] = db.scalar(text("SELECT pg_backend_pid()"))
+            # Inject the durable completion transition under the same run lock
+            # as AgentRepository.complete_run; tool execution is not part of this
+            # row-lock regression (covered separately by the Runtime tests).
+            run = db.scalar(select(AgentRun).where(
+                AgentRun.id == identity["run_id"],
+            ).with_for_update())
+            run.state = "completed"
+        schedules.notify_run_completed(identity["run_id"])
+
+    def is_run_lock(statement):
+        return "cw_agent_runs" in statement and "FOR UPDATE" in statement.upper()
+
+    def before_cursor(_conn, _cursor, statement, _params, _context, _executemany):
+        if get_ident() == identity.get("worker_thread") and is_run_lock(statement):
+            worker_attempted.set()
+
+    def after_cursor(_conn, _cursor, statement, _params, _context, _executemany):
+        if (get_ident() == identity.get("admission_thread") and run_created.is_set()
+                and is_run_lock(statement)):
+            link_locked.set()
+            assert release_link.wait(15), "timed out waiting to publish the occurrence"
+
+    event.listen(engine, "before_cursor_execute", before_cursor)
+    event.listen(engine, "after_cursor_execute", after_cursor)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            published = pool.submit(publish)
+            try:
+                assert run_created.wait(15)
+                assert link_locked.wait(15), "publication did not lock the admitted run"
+                completed = pool.submit(complete)
+                assert worker_attempted.wait(15)
+                _wait_for_postgres_lock(engine, identity["worker_pid"])
+            finally:
+                release_link.set()
+            accepted = published.result(timeout=15)
+            completed.result(timeout=15)
+    finally:
+        release_link.set()
+        event.remove(engine, "before_cursor_execute", before_cursor)
+        event.remove(engine, "after_cursor_execute", after_cursor)
+
+    assert accepted["state"] == "accepted" and accepted["run_id"] == identity["run_id"]
+    # Replay both durable messages in parallel; the same notice is authoritative.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        replay = pool.submit(schedules.accept_occurrence, automation["id"], automation["revision"], due)
+        callback = pool.submit(schedules.notify_run_completed, identity["run_id"])
+        assert replay.result(timeout=15)["run_id"] == identity["run_id"]
+        callback.result(timeout=15)
+    with repository.sessions() as db:
+        assert db.scalar(select(func.count()).select_from(AutomationOccurrence).where(
+            AutomationOccurrence.automation_id == automation["id"],
+        )) == 1
+        notices = db.scalars(select(Notification).where(Notification.automation_id == automation["id"])).all()
+        assert len(notices) == 1 and notices[0].kind == "automation_completed"
+        assert notices[0].occurrence_id == accepted["occurrence_id"]
+        assert db.get(NotificationOutbox, notices[0].id) is not None
+
+    cancelled = schedules.cancel(user, automation["id"], automation["revision"])
+    schedules.reconciliation_applied(automation["id"], cancelled["revision"], enabled=False)
+
+
 @pytest.mark.parametrize("operation", ["cancel", "steer", "cancel_child"])
 def test_conversation_control_does_not_deadlock_worker_with_owner_fk_lock(repository, operation):
     """Actual PostgreSQL cycle: worker locks Run/Task, controller locks Account.
