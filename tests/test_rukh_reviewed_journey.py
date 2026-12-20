@@ -10,6 +10,7 @@ import asyncio
 import hashlib
 import io
 import json
+import zipfile
 from dataclasses import replace
 
 import pytest
@@ -26,9 +27,9 @@ from services.coworker.agent_runtime import AgentRuntime
 from services.coworker.agent_schemas import AgentV3Decision
 from services.coworker.drafting import DeepSeekDraftModel, DraftResult
 from services.coworker.exports import validate_day6_exports
-from services.coworker.models import AgentOutbox, AgentRun, Artifact, ModelAttempt, Task, ToolReceipt
+from services.coworker.models import AgentOutbox, AgentRun, Artifact, ExternalAction, ModelAttempt, Task, ToolReceipt
 from services.coworker.runner import DocumentRunner
-from services.coworker.schemas import DraftPackage
+from services.coworker.schemas import DocumentPackage, DraftPackage
 
 
 def _json(response, status=200):
@@ -347,3 +348,193 @@ def test_reviewed_source_to_native_result_and_same_conversation_return(
     assert messages[0]["resource_links"] == [{"resource_type": "agent_run", "resource_id": run_id}]
     assert client.get(f'/api/v1/documents/{edited["id"]}/content', headers=foreign).status_code == 404
     assert _counts(container) == before_counts
+
+
+@pytest.mark.parametrize("instruction,language,interaction_language,title,body,revision", [
+    (
+        "মায়াকে ৩১ ডিসেম্বর ২০২৬-এর মধ্যে ৩০০ টাকা দেওয়ার কথা মনে করিয়ে দেওয়ার জন্য ইংরেজিতে একটি খসড়া লিখুন। পাঠাবেন না।",
+        "en", "bn", "Payment reminder",
+        "Dear Maya, please pay BDT 300 by 31 December 2026.",
+        "Dear Maya, a friendly reminder to pay BDT 300 by 31 December 2026. Thank you!",
+    ),
+    (
+        "Redacta un borrador en árabe para recordarle a Maya que pague 300 BDT antes del 31 de diciembre de 2026. No enviar.",
+        "ar", "es", "تذكير بالدفع",
+        "عزيزتي مايا، يرجى دفع مبلغ 300 تاكا بنغلاديشي قبل 31 ديسمبر 2026.",
+        "عزيزتي مايا، تذكير ودي بدفع مبلغ 300 تاكا بنغلاديشي قبل 31 ديسمبر 2026. شكراً لك.",
+    ),
+])
+def test_reviewed_reminder_draft_survives_worker_and_client_replacement(
+    container, signed_client, instruction, language, interaction_language, title, body, revision,
+):
+    """Only inference is simulated; real admission, checkpoints, and exports are used."""
+    settings = replace(
+        container.settings, conversations_enabled=True, agent_runtime_enabled=True,
+        agent_runtime_v3_enabled=True, intelligent_planner_enabled=True,
+        work_services_enabled=True, context_retrieval_enabled=True,
+    )
+    settings.validate()
+    container.settings = settings
+    for service in (container.repository, container.agent, container.conversations,
+                    container.conversation_task_briefs, container.conversation_dispatch,
+                    container.memory, container.context):
+        service.settings = settings
+    client, headers = signed_client
+    auth, other = headers(), headers("other-owner")
+    conversation = _json(client.post("/api/v1/conversations", headers={
+        **auth, "Idempotency-Key": "reminder-draft-conversation",
+    }, json={"title": title}), 201)
+    conversation_path = f'/api/v1/conversations/{conversation["id"]}'
+
+    def submit(objective, key, sequence, sources=None):
+        sources = sources or []
+        message = _json(client.post(conversation_path + "/messages", headers=auth, json={
+            "text": objective, "client_request_key": key, "selected_resource_ids": sources,
+        }), 201)
+        brief = {
+            "objective": objective, "deliverables": ["Private reminder draft"],
+            "constraints": ["Do not send"], "output_language": language,
+            "interaction_language": interaction_language, "source_ids": sources,
+        }
+        path = conversation_path + f'/messages/{message["id"]}'
+        preview = _json(client.post(path + "/task-brief/preview", headers=auth, json={
+            "expected_sequence": sequence, "brief": brief, "memory_pins": [],
+        }))
+        payload = {
+            "expected_sequence": sequence, "reviewed_brief": preview["brief"],
+            "expected_digest": preview["canonical_digest"], "output_language": language,
+            "memory_pins": [],
+        }
+        admitted = _json(client.post(path + "/dispatch", headers=auth, json=payload), 202)
+        replay = client.post(path + "/dispatch", headers=auth, json=payload)
+        assert _json(replay)["run_id"] == admitted["run_id"]
+        assert replay.headers["Idempotent-Replayed"] == "true"
+        return admitted["run_id"], path, payload
+
+    class Planner:
+        async def decide(self, goal, tools, observations, *, remaining_budget, dependencies):
+            assert "document.create" in tools
+            assert dependencies["reviewed_brief"]["objective"] == goal
+            assert dependencies["reviewed_brief"]["output_language"] == language
+            assert dependencies["reviewed_brief"]["constraints"] == ["Do not send"]
+            decision = (AgentV3Decision(decision="complete") if observations else AgentV3Decision(
+                decision="next_step", tool="document.create", objective=goal))
+            return decision, 30, 1, {
+                "model": "synthetic-inference", "prompt_sha256": "a" * 64,
+                "tool_schema_sha256": "b" * 64,
+            }
+
+    class Draft:
+        calls = 0
+        revision_sources = None
+
+        def messages(self, task, sources):
+            return DeepSeekDraftModel(settings).messages(task, sources)
+
+        async def generate(self, messages, output_language, source_ids):
+            self.calls += 1
+            payload = json.loads(messages[-1]["content"])
+            assert output_language == payload["task"]["output_language"] == language
+            reviewed = payload["context"]["reviewed_brief"]
+            assert reviewed["interaction_language"] == interaction_language
+            assert reviewed["constraints"] == ["Do not send"]
+            assert reviewed["objective"] == expected_objective
+            if self.calls == 2:
+                self.revision_sources = payload["context"]["sources"]
+            return DraftResult(DocumentPackage.model_validate({
+                "kind": "document", "output_language": language,
+                "document": {"title": title, "sections": [
+                    {"paragraphs": [body if self.calls == 1 else revision],
+                     "source_ids": ["brief"] if self.calls == 1 else ["brief", original_artifact]},
+                ]},
+            }), 100, 1)
+
+    class InterruptedRunner(DocumentRunner):
+        async def phase(self, task_id, phase):
+            await super().phase(task_id, phase)
+            if phase == "draft":
+                # The model result is committed, but the old worker never
+                # acknowledges the rest of the activity.
+                raise asyncio.CancelledError
+
+    def verify_output(run_id, expected):
+        run = _json(client.get(f"/api/v1/agent-runs/{run_id}", headers=auth))
+        assert run["state"] == "completed" and run["evidence"]["verified_receipt_count"] == 1
+        task_id = run["tool_invocations"][0]["receipt"]["resource_id"]
+        task = _json(client.get(f"/api/v1/tasks/{task_id}", headers=auth))
+        assert task["output_language"] == language and task["state"] == "completed"
+        files = {artifact["filename"]: artifact for artifact in task["artifacts"]}
+        text_artifact = files["document.txt"]
+        for filename in ("document.txt", "document.docx", "document.pdf"):
+            artifact = files[filename]
+            path = f'/api/v1/artifacts/{artifact["id"]}/content'
+            response = client.get(path, headers=auth)
+            assert response.status_code == 200
+            assert len(response.content) == artifact["byte_size"]
+            assert hashlib.sha256(response.content).hexdigest() == artifact["sha256"]
+            assert client.get(path, headers=other).status_code == 404
+            if filename.endswith(".txt"):
+                assert expected in response.content.decode("utf-8")
+            elif filename.endswith(".docx"):
+                paragraphs = [p.text for p in Document(io.BytesIO(response.content)).paragraphs]
+                assert expected in paragraphs
+                if language == "ar":
+                    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+                        assert b"w:bidi" in archive.read("word/document.xml")
+            else:
+                assert len(PdfReader(io.BytesIO(response.content)).pages) >= 1
+        return text_artifact["id"]
+
+    expected_objective = instruction
+    run_id, path, payload = submit(instruction, "reminder-original", 1)
+    model = Draft()
+    runtime = AgentRuntime(container, InterruptedRunner(container, model), planner=Planner())
+    assert asyncio.run(runtime.decide_v3(run_id, activity_key="reminder-plan")) == {
+        "decision": "next_step", "ordinal": 1,
+    }
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(runtime.execute_step(run_id, 1))
+    with container.repository.sessions() as db:
+        task = db.scalar(select(Task).where(Task.agent_run_id == run_id))
+        assert container.repository.step(task.id, "draft") is not None
+        assert db.scalar(select(func.count()).select_from(Artifact)) == 0
+
+    # Reconnect with a fresh HTTP client and worker, replay the same request.
+    client.close()
+    client = type(client)(client.app)
+    assert _json(client.post(path + "/dispatch", headers=auth, json=payload))["run_id"] == run_id
+    recovered = AgentRuntime(container, DocumentRunner(container, model), planner=Planner())
+    assert asyncio.run(recovered.execute_step(run_id, 1)) == {"status": "completed"}
+    assert asyncio.run(recovered.decide_v3(run_id, activity_key="reminder-complete")) == {"decision": "complete"}
+    recovered.complete(run_id)
+    original_artifact = verify_output(run_id, body)
+    assert model.calls == 1
+
+    expected_objective = "Revise the selected document to sound friendlier; preserve all facts. Do not send."
+    revision_id, _, _ = submit(expected_objective, "reminder-revision", 2, [original_artifact])
+    assert revision_id != run_id
+    assert asyncio.run(recovered.decide_v3(revision_id, activity_key="revision-plan")) == {
+        "decision": "next_step", "ordinal": 1,
+    }
+    assert asyncio.run(recovered.execute_step(revision_id, 1)) == {"status": "completed"}
+    assert asyncio.run(recovered.decide_v3(revision_id, activity_key="revision-complete")) == {"decision": "complete"}
+    recovered.complete(revision_id)
+    assert verify_output(revision_id, revision) != original_artifact
+    assert verify_output(run_id, body) == original_artifact
+    assert any(
+        source["id"] == original_artifact and source["artifact_id"] == original_artifact
+        and body in source["text"]
+        for source in model.revision_sources
+    )
+    with container.repository.sessions() as db:
+        selected = db.get(Artifact, original_artifact)
+        revised_task = db.scalar(select(Task).where(Task.agent_run_id == revision_id))
+        draft_step = container.repository.step(revised_task.id, "draft")
+        assert {source["id"] for source in model.revision_sources} == {"brief", original_artifact}
+        assert any(source["id"] == original_artifact and source["sha256"] == selected.sha256
+                   and "text" not in source and "object_key" not in source
+                   for source in draft_step["sources"])
+    assert model.calls == 2
+    assert _counts(container)["AgentRun"] == _counts(container)["AgentOutbox"] == 2
+    with container.repository.sessions() as db:
+        assert db.scalar(select(func.count()).select_from(ExternalAction)) == 0

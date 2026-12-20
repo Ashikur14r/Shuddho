@@ -715,7 +715,9 @@ class AgentRuntime:
             self.container.automations.notify_run_completed(run_id)
 
     def fail(self, run_id: str, code: str, message: str):
-        run = self.repo.worker_run(run_id)
+        # Failed source revalidation is itself a reason to settle failure;
+        # do not reload revoked task context merely to locate owned cleanup.
+        owner = self.repo.owner_for_cleanup(run_id)
         for ordinal in range(1, 9):
             try:
                 invocation = self.repo.invocation_for_step(run_id, ordinal)
@@ -726,7 +728,7 @@ class AgentRuntime:
                 self.container.repository.fail(step["resource_id"], code, message)
             if step and step.get("resource_type") == "sandbox_session":
                 try:
-                    self.container.sandbox.cancel_for_cleanup(run["owner_id"], step["resource_id"])
+                    self.container.sandbox.cancel_for_cleanup(owner, step["resource_id"])
                 except CoworkerError:
                     pass
         self.repo.fail_run(run_id, code, message)

@@ -1200,3 +1200,89 @@ def test_task_brief_body_filters_unoffered_artifact_labels_and_preserves_legacy_
     assert payload["history"][0]["source_ids"] == ["allowed"]
     assert payload["history"][1] == history[1]
     assert history[0]["artifact_source_labels"]["outside"] == "private.txt"
+
+
+@pytest.mark.parametrize("instruction,output_language,interaction_language", [
+    (
+        "মায়াকে ৩১ ডিসেম্বর ২০২৬-এর মধ্যে ৩০০ টাকা দেওয়ার কথা মনে করিয়ে দেওয়ার জন্য ইংরেজিতে একটি খসড়া লিখুন। পাঠাবেন না।",
+        "en", "bn",
+    ),
+    (
+        "Redacta un borrador en árabe para recordarle a Maya que pague 300 BDT antes del 31 de diciembre de 2026. No enviar.",
+        "ar", "es",
+    ),
+])
+def test_reviewed_unsent_reminder_draft_keeps_one_run_and_language_binding(
+    container, instruction, output_language, interaction_language,
+):
+    owner, conversation, messages, service, dispatch = setup(container, "reviewed-reminder")
+    item = append(messages, owner, conversation, instruction, "reviewed-reminder")
+    reviewed = TaskBrief(
+        objective=instruction, deliverables=["Private reminder draft"],
+        constraints=["Do not send"], output_language=output_language,
+        interaction_language=interaction_language,
+    )
+    preview = service.validate(owner, conversation["id"], item["id"], expected_sequence=1,
+                               brief=reviewed)
+    with dispatch.sessions() as db:
+        assert db.scalar(select(func.count()).select_from(AgentRun)) == 0
+    options = dict(expected_sequence=1, reviewed_brief=reviewed,
+                   expected_digest=preview["canonical_digest"], output_language=output_language)
+    first, created = dispatch.dispatch(owner, conversation["id"], item["id"], **options)
+    second, replay_created = dispatch.dispatch(owner, conversation["id"], item["id"], **options)
+    assert created and not replay_created
+    assert first["run_id"] == second["run_id"]
+    worker = container.agent.worker_run(first["run_id"])
+    assert worker["goal"] == instruction
+    assert worker["output_language"] == output_language
+    assert worker["reviewed_brief"]["brief"]["interaction_language"] == interaction_language
+    with dispatch.sessions() as db:
+        assert db.scalar(select(func.count()).select_from(AgentRun)) == 1
+        assert db.scalar(select(func.count()).select_from(AgentOutbox)) == 1
+        assert db.get(AgentRun, first["run_id"]).action_ids == []
+
+
+def test_legacy_reviewed_task_rechecks_selected_artifact_before_draft_commit(container):
+    """Omitted memory selection must not disable source-version revalidation."""
+    from services.coworker.models import Step
+    from services.coworker.schemas import TaskCreate
+
+    owner, conversation, messages, service, dispatch = setup(container, "legacy-artifact-commit")
+    settings = replace(service.settings, context_retrieval_enabled=True)
+    for target in (service, dispatch, container.agent, container.repository, container.context, container.memory):
+        target.settings = settings
+    artifact = Artifact(
+        id=str(uuid4()), owner_id=owner, filename="selected-draft.txt",
+        content_type="text/plain", object_key="private/selected-draft",
+        sha256=sha256(b"Approved draft.").hexdigest(), byte_size=len(b"Approved draft."),
+        expires_at=utcnow() + timedelta(days=1),
+    )
+    with dispatch.sessions.begin() as db:
+        db.add(artifact)
+    item, _ = messages.append_message(owner, conversation["id"], MessageCreate(
+        text="Revise the selected document.", client_request_key="legacy-artifact-input",
+        selected_resource_ids=[UUID(artifact.id)],
+    ))
+    reviewed = TaskBrief(objective="Revise the selected document", source_ids=[UUID(artifact.id)],
+                         deliverables=["Edited document"], output_language="en")
+    preview = service.validate(owner, conversation["id"], item["id"], expected_sequence=1, brief=reviewed)
+    run, _ = dispatch.dispatch(owner, conversation["id"], item["id"], expected_sequence=1,
+                               reviewed_brief=reviewed, expected_digest=preview["canonical_digest"])
+    run_id = run["run_id"]
+    ordinal = container.agent.append_v3_step(owner, run_id, "document.create", reviewed.objective)
+    invocation = container.agent.invocation_for_step(run_id, ordinal)
+    args = invocation["arguments"]
+    task, _ = container.repository.create_task(
+        owner, TaskCreate(skill_id="document", instruction=args["instruction"], notes=args["notes"],
+                          document_ids=args["document_ids"], output_language=args["output_language"]),
+        f"agent:{run_id}:{ordinal}", enqueue=False, agent_run_id=run_id, agent_step_id=invocation["step_id"],
+    )
+    container.repository.begin_phase(task["id"], "draft", "Preparing draft")
+    # Model inference may already have read the still-valid selected text.
+    with dispatch.sessions.begin() as db:
+        db.get(Artifact, artifact.id).expires_at = utcnow() - timedelta(seconds=1)
+    with pytest.raises(CoworkerError) as denied:
+        container.repository.save_step(task["id"], "draft", {"draft": {"text": "Stale output"}})
+    assert denied.value.code == "context_sources_changed"
+    with dispatch.sessions() as db:
+        assert db.get(Step, (task["id"], "draft")) is None

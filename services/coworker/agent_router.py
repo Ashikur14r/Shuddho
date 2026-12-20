@@ -284,6 +284,17 @@ _DRAFT_ONLY_MARKERS = (
     "جهز مسودة",
 )
 
+# The purpose of an unsent message is not an instruction to schedule a
+# reminder. Keep the phrase narrow: suppress only its own automation marker,
+# never another reminder or recurring-schedule instruction in the same goal.
+_REMINDER_DRAFT_PURPOSES = (
+    "to remind",
+    "para recordar",
+    "para recordarle",
+    "মনে করিয়ে দেওয়ার জন্য",
+    "মনে করিয়ে দেওয়ার জন্য",
+)
+
 _UNSUPPORTED_CONNECTORS = (
     "slack",
     "whatsapp",
@@ -546,7 +557,18 @@ def qualify_agent_goal(
             message="That connector/action is not registered for execution.",
         )
 
-    if _has_any(text, _AUTOMATION_MARKERS):
+    reminder_draft = (
+        _has_any(text, _DRAFT_ONLY_MARKERS)
+        and _has_any(text, _EMAIL_SEND_NEGATIONS)
+        and _has_any(text, _REMINDER_DRAFT_PURPOSES)
+        and not _has_any(_EMAIL_SEND_NEGATION_PATTERN.sub(" ", text), _SEND_MARKERS)
+    )
+    automation_text = text
+    if reminder_draft:
+        for purpose in _REMINDER_DRAFT_PURPOSES:
+            if not purpose.isascii():
+                automation_text = automation_text.replace(purpose, " ")
+    if _has_any(automation_text, _AUTOMATION_MARKERS):
         destructive = _has_any(text, ("cancel", "delete", "stop", "disable"))
         return _decision(
             intent="automation",
@@ -680,6 +702,11 @@ def qualify_agent_goal(
                     )
                 )
             )
+        elif name == "document.create":
+            # A generic reminder draft has no designated delivery medium.
+            # Use the existing private document tool unless a specific tool
+            # (e.g. email.draft) already matched.
+            matched = _has_any(text, phrases) or (reminder_draft and not selected)
         else:
             matched = _has_any(text, phrases)
         if not matched:

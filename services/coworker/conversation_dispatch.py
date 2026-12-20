@@ -8,11 +8,13 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
+from contextlib import contextmanager
 from datetime import timedelta
 from pathlib import PurePath
 from uuid import uuid4
 
 from sqlalchemy import func, select
+from sqlalchemy.exc import OperationalError
 
 from .agent_repository import ACTIVE_RUN_STATES
 from .agent_router import qualify_agent_goal
@@ -48,6 +50,19 @@ class ConversationDispatchService:
     def _lock_account(db, owner):
         if db.scalar(select(Account.id).where(Account.id == owner).with_for_update()) is None:
             raise not_found()
+
+    @contextmanager
+    def _control_transaction(self, conflict_code: str, conflict_message: str):
+        # Account-first conversation control must not wait on an Agent worker
+        # holding a run or child row and about to acquire an owner FK lock.
+        # Roll back the entire transaction before returning the retry conflict.
+        try:
+            with self.sessions.begin() as db:
+                yield db
+        except OperationalError as error:
+            if getattr(error.orig, "sqlstate", None) != "55P03":
+                raise
+            raise CoworkerError(conflict_code, conflict_message, 409) from None
 
     @staticmethod
     def _conversation(db, owner, conversation_id):
@@ -341,7 +356,9 @@ class ConversationDispatchService:
         invalidation included) and cannot silently create a replacement run.
         """
         self._enabled()
-        with self.sessions.begin() as db:
+        with self._control_transaction(
+            "agent_revision_conflict", "Agent progress is updating. Refresh activity before cancelling.",
+        ) as db:
             self._lock_account(db, owner)
             conversation = self._conversation(db, owner, conversation_id)
             message = self._message(db, owner, conversation_id, message_id)
@@ -355,7 +372,7 @@ class ConversationDispatchService:
                 raise CoworkerError("conversation_run_missing", "This message has no linked Agent run.", 409)
             run = db.scalar(select(AgentRun).where(
                 AgentRun.id == links[0].get("resource_id"), AgentRun.owner_id == owner,
-            ).with_for_update())
+            ).with_for_update(nowait=True))
             if run is None:
                 raise not_found()
             if run.cancel_requested and run.state == "cancelled":
@@ -364,7 +381,7 @@ class ConversationDispatchService:
                 raise CoworkerError(
                     "agent_revision_conflict", "Agent progress changed. Refresh activity before cancelling.", 409,
                 )
-            self.agent.cancel_in_session(db, owner, run.id)
+            self.agent.cancel_in_session(db, owner, run.id, nowait=True)
             return {"run_id": run.id, "state": run.state, "event_sequence": run.event_sequence}
 
     def steer(self, owner: str, conversation_id: str, message_id: str, *,
@@ -374,7 +391,9 @@ class ConversationDispatchService:
         instruction = instruction.strip() if isinstance(instruction, str) else ""
         if not instruction or len(instruction) > 4000:
             raise CoworkerError("agent_steering_invalid", "Use an instruction of 1 to 4000 characters.", 422)
-        with self.sessions.begin() as db:
+        with self._control_transaction(
+            "agent_steering_revision_conflict", "Agent progress is updating. Refresh the task before steering again.",
+        ) as db:
             self._lock_account(db, owner)
             conversation = self._conversation(db, owner, conversation_id)
             message = self._message(db, owner, conversation_id, message_id)
@@ -389,7 +408,7 @@ class ConversationDispatchService:
             run = db.scalar(select(AgentRun).where(
                 AgentRun.id == links[0].get("resource_id"),
                 AgentRun.owner_id == owner,
-            ).with_for_update())
+            ).with_for_update(nowait=True))
             if run is None:
                 raise not_found()
             if run.runtime_version != 3:

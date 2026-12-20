@@ -1608,6 +1608,10 @@ class Repository:
                             else SKILLS[request.skill_id].version
                         ),
                         deadline_at=utcnow() + timedelta(seconds=self.settings.task_timeout_seconds))
+            # Admission follows a separate Agent tool-claim transaction. A
+            # correction in that gap must not create a child, outbox or quota
+            # charge. Preserve existing idempotent task replay above.
+            self._require_task_memory_pins(db, task)
             db.add(task)
             db.flush()
             if reviewed_publication is not None:
@@ -1834,7 +1838,7 @@ class Repository:
         return documents
 
     # Below this boundary, calls are made only by the trusted worker/dispatcher.
-    def worker_task(self, task_id, check_live=True):
+    def worker_task(self, task_id, check_live=True, *, revalidate_admitted_context=False):
         with self.sessions() as db:
             task = db.get(Task, task_id)
             if task is None:
@@ -1876,6 +1880,10 @@ class Repository:
                         )
                     self._reviewed_research_worker_task(db, task)
             documents = self._task_source_documents(db, task)
+            if revalidate_admitted_context:
+                # A fresh external dispatch needs current authority, not just
+                # the earlier reservation. Do not add this to historical reads.
+                self._require_task_memory_pins(db, task)
             return {"id": task.id, "owner_id": task.owner_id, "instruction": task.instruction,
                     "workflow_version": task.workflow_version, "skill_id": task_skill_for_version(task.workflow_version).id,
                     "notes": task.notes, "output_language": task.output_language, "documents": documents,
@@ -1891,7 +1899,7 @@ class Repository:
             raise CoworkerError("task_terminal", "This task has already finished.", 409)
 
     def _lock_task_checkpoint(self, db, task_id, phase):
-        if phase in {"draft", "export", "complete"}:
+        if phase in {"research", "draft", "export", "complete"}:
             owner = db.scalar(select(Task.owner_id).where(
                 Task.id == task_id, Task.agent_run_id.is_not(None),
             ))
@@ -1915,8 +1923,12 @@ class Repository:
         ).execution_options(populate_existing=True))
         if run is None:
             raise CoworkerError("task_run_scope", "The task's run could not be verified.", 409)
+        from .conversation_context import require_admitted_conversation_run_sources
         from .project_scope import require_admitted_briefing_sources
         require_admitted_briefing_sources(db, run)
+        # Conversation source validity is independent of the newer memory-pin
+        # contract; legacy admitted runs may also reference expiring artifacts.
+        require_admitted_conversation_run_sources(db, run)
         context = run.project_context or {}
         reviewed = run.reviewed_brief or {}
         if not isinstance(context, dict) or not isinstance(reviewed, dict):
@@ -1924,9 +1936,7 @@ class Repository:
         from .task_brief_schemas import MEMORY_BOUND_BRIEF_VERSION
         if "memory_pins" not in context and reviewed.get("schema_version") != MEMORY_BOUND_BRIEF_VERSION:
             return
-        from .conversation_context import require_admitted_conversation_run_sources
         from .memory_repository import require_current_memory_pins
-        require_admitted_conversation_run_sources(db, run)
         require_current_memory_pins(db, task.owner_id, task.workspace_id, context.get("memory_pins"), self.settings)
 
     def begin_phase(self, task_id, phase, message):
@@ -1936,7 +1946,7 @@ class Repository:
             completed = db.get(Step, (task_id, phase))
             if completed is not None:
                 return completed.output
-            if phase in {"draft", "export", "complete"}:
+            if phase in {"research", "draft", "export", "complete"}:
                 self._require_task_memory_pins(db, task)
             if task.phase != phase or task.state != "running":
                 self._event(db, task, "running", phase, message)
@@ -1948,7 +1958,7 @@ class Repository:
             self._check_live(task)
             existing = db.get(Step, (task_id, phase))
             if existing is None:
-                if phase in {"draft", "export"}:
+                if phase in {"research", "draft", "export"}:
                     self._require_task_memory_pins(db, task)
                 db.add(Step(task_id=task_id, phase=phase, output=output))
             return existing.output if existing else output
@@ -1989,6 +1999,10 @@ class Repository:
                     raise CoworkerError(
                         "skill_run_scope", "The owning Agent run is unavailable.", 409,
                     )
+            # Match other child checkpoints: acquire the account FK reference
+            # before the task lock, then validate pinned facts under row locks.
+            if existing.agent_run_id is not None and not lock_account_reference(db, existing.owner_id):
+                raise not_found()
             task = db.scalar(select(Task).where(Task.id == task_id).with_for_update())
             self._check_live(task)
             if task.workflow_version not in {"work_research_v1", REVIEWED_RESEARCH_WORKFLOW_VERSION}:
@@ -2003,6 +2017,7 @@ class Repository:
                 )
             if db.get(Step, (task_id, "search_attempt")):
                 raise CoworkerError("search_outcome_unknown", "The previous search could not be recovered. Create a new task to search again.", 409)
+            self._require_task_memory_pins(db, task)
             db.add(Step(task_id=task_id, phase="search_attempt", output={
                 "provider": self.settings.search_provider, "state": "reserved", "reserved_credits": 1,
                 "actual_credits": None, "accounted_credits": 1,
