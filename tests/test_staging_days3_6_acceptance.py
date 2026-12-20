@@ -704,6 +704,7 @@ def test_day6_rejects_duplicate_research_evidence_within_each_language(language,
     "https://example.org:0443/study-1",
     "https://example.org./study-1",
     "https://EXAMPLE.ORG.:443/study-1",
+    "https://example。org/study-1",  # DNS IDNA dot alias.
 ])
 def test_day6_rejects_same_research_source_with_equivalent_https_origin(language, alias):
     args = evidence()
@@ -765,6 +766,29 @@ def test_day6_rejects_private_or_nonpublic_research_url(language, url):
 
 
 @pytest.mark.parametrize("url", [
+    "https://service.internal/report",  # Runtime research rejects local-only suffixes.
+    "https://service.internal./report",
+    "https://service。internal/report",  # IDNA normalization retains the local suffix.
+    "https://service.lan/report",
+    "https://127.0.0.0x1/report",       # Alternate numeric host notation.
+    "https://not a domain.example/report",
+    "https://[bad/report",             # Invalid IPv6 literal syntax.
+    "https://224.0.0.1/report",        # Multicast is not a public HTTPS endpoint.
+    "https://[2606:4700:4700::1111%25eth0]/report",  # Local interface scope.
+    "https://[2606:4700:4700::1111%25eth1]/report",
+    "https://exam\tple.org/report",    # urlsplit would silently remove the control.
+    "https://example.org/%0aheader",   # Encoded controls are rejected by research.
+])
+def test_day6_rejects_invalid_or_nonpublic_research_source_urls(url):
+    args = evidence()
+    research = next(row for row in args[4]["cases"]
+                    if row["workflow"] == "research" and row["language"] == "en")
+    research["citations"][0]["url"] = url
+    with pytest.raises(gate.Days36EvidenceError, match="public HTTPS"):
+        validate(args)
+
+
+@pytest.mark.parametrize("url", [
     "https://example.org/study-1",   # ordinary approved DNS URL
     "https://1.1.1.1/study-1",       # globally routable IPv4 literal
     "https://[2001:4860:4860::8888]/study-1",  # globally routable IPv6
@@ -776,6 +800,22 @@ def test_day6_public_https_source_urls_remain_structurally_valid(url):
     research["citations"][0]["url"] = url
     # Structural acceptance is NOT evidence of a genuine hosted retrieval.
     assert validate(args)["status"] == "evidence_internally_consistent_not_live_attested"
+
+
+@pytest.mark.parametrize("language", ["bn", "en"])
+@pytest.mark.parametrize("retrieved_at", [
+    "2026-11-18T06:21:00Z",  # After the research run, before readback.
+    "2026-11-18T06:32:00Z",  # Even after the case readback.
+])
+def test_day6_rejects_research_sources_retrieved_after_the_owning_run(language, retrieved_at):
+    args = evidence()
+    research = next(row for row in args[4]["cases"]
+                    if row["workflow"] == "research" and row["language"] == language)
+    research["citations"][0]["retrieved_at"] = retrieved_at
+    # The overall Day 6 exercise is still active, but a source fetched after
+    # this run finished cannot have supported the comparison it generated.
+    with pytest.raises(gate.Days36EvidenceError, match="retrieval.*postdates"):
+        validate(args)
 
 
 @pytest.mark.parametrize(("field", "foreign"), [
