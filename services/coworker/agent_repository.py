@@ -30,13 +30,13 @@ ACTIVE_RUN_STATES = {"queued", "planning", "running", "awaiting_approval"}
 AGENT_TERMINAL_STATES = {"completed", "failed", "cancelled", "needs_input", "blocked"}
 
 
-def _settle_agent_browser_session(db, owner: str, session_id: str, *, completed: bool) -> None:
+def _settle_agent_browser_session(db, owner: str, session_id: str, *, completed: bool, nowait: bool = False) -> None:
     """Atomically release one-use broker sessions with the owning Agent ledger."""
     session = db.scalar(select(BrowserSession).where(
         BrowserSession.id == session_id,
         BrowserSession.owner_id == owner,
         BrowserSession.idempotency_key.like("agent:%"),
-    ).with_for_update())
+    ).with_for_update(nowait=nowait))
     if (
         session is None
         or session.state in {"cancelled", "completed", "expired", "failed"}
@@ -71,7 +71,7 @@ def _settle_agent_browser_session(db, owner: str, session_id: str, *, completed:
     for cmd in db.scalars(select(BrowserCommand).where(
         BrowserCommand.session_id == session.id,
         BrowserCommand.owner_id == owner,
-    ).with_for_update()):
+    ).with_for_update(nowait=nowait)):
         # Captured source bytes are transient. Once the Agent receipt settles,
         # scrub the sealed body from the browser ledger in the same transaction.
         if "agent_page_text_sealed" in (cmd.result or {}):
@@ -626,10 +626,10 @@ class AgentRepository:
         db.add(AgentEvent(run_id=run.id, sequence=run.event_sequence, owner_id=run.owner_id,
                           state=state, phase=phase, message=message))
 
-    def _run(self, db, owner: str, run_id: str, lock: bool = False) -> AgentRun:
+    def _run(self, db, owner: str, run_id: str, lock: bool = False, *, nowait: bool = False) -> AgentRun:
         query = select(AgentRun).where(AgentRun.id == run_id, AgentRun.owner_id == owner)
         if lock:
-            query = query.with_for_update()
+            query = query.with_for_update(nowait=nowait)
         value = db.scalar(query)
         if value is None:
             raise not_found()
@@ -1909,9 +1909,13 @@ class AgentRepository:
         with self.sessions.begin() as db:
             return self.cancel_in_session(db, owner, run_id)
 
-    def cancel_in_session(self, db, owner: str, run_id: str) -> dict:
-        """Cancel through the existing state/tool ledger inside an owned transaction."""
-        run = self._run(db, owner, run_id, lock=True)
+    def cancel_in_session(self, db, owner: str, run_id: str, *, nowait: bool = False) -> dict:
+        """Cancel through the existing state/tool ledger inside an owned transaction.
+
+        Account-first conversation control passes nowait to avoid holding the
+        Account lock while a worker owns a child that needs an Account FK.
+        """
+        run = self._run(db, owner, run_id, lock=True, nowait=nowait)
         if run.state in AGENT_TERMINAL_STATES:
             return self._dto(db, run)
         run.cancel_requested = True
@@ -1921,19 +1925,19 @@ class AgentRepository:
         )):
             if step.output.get("resource_type") == "browser_session":
                 _settle_agent_browser_session(
-                    db, owner, step.output["resource_id"], completed=False,
+                    db, owner, step.output["resource_id"], completed=False, nowait=nowait,
                 )
             if step.output.get("resource_type") == "action":
                 action_row = db.scalar(select(ExternalAction).where(
                     ExternalAction.id == step.output.get("resource_id"), ExternalAction.owner_id == owner,
-                ).with_for_update())
+                ).with_for_update(nowait=nowait))
                 if action_row is not None and action_row.state in {"awaiting_approval", "queued"}:
                     action_row.state, action_row.finished_at = "cancelled", utcnow()
                     self._audit(db, owner, action_row.id, "action.cancelled_agent")
             if step.state == "running" and step.output.get("resource_type") == "task":
                 task_row = db.scalar(select(Task).where(
                     Task.id == step.output.get("resource_id"), Task.owner_id == owner,
-                ).with_for_update())
+                ).with_for_update(nowait=nowait))
                 if task_row is not None and task_row.state not in {"completed", "failed", "cancelled", "needs_input"}:
                     task_row.cancel_requested = True
             step.state = "cancelled"

@@ -2536,3 +2536,132 @@ def test_weekly_briefing_parallel_retries_commit_one_goal_and_schedule(repositor
     with repository.sessions() as db:
         outbox = db.get(AutomationScheduleOutbox, schedule_id)
         assert outbox.delivered and outbox.desired_revision == cancelled["revision"]
+
+
+@pytest.mark.parametrize("operation", ["cancel", "steer", "cancel_child"])
+def test_conversation_control_does_not_deadlock_worker_with_owner_fk_lock(repository, operation):
+    """Actual PostgreSQL cycle: worker locks Run/Task, controller locks Account.
+
+    Pause the real worker after the row lock and release it only once the
+    control transaction reaches that same row. The control must roll back with
+    a revision conflict so the worker can still take its Account reference.
+    """
+    from services.coworker.agent_repository import AgentRepository
+    from services.coworker.conversation_dispatch import ConversationDispatchService
+    from services.coworker.conversation_repository import ConversationRepository
+    from services.coworker.conversation_schemas import ConversationCreate, MessageCreate
+    from services.coworker.memory_repository import MemoryRepository
+    from services.coworker.memory_schemas import MemoryFactCreate
+    from services.coworker.task_brief_schemas import MemoryPin
+    from services.coworker.models import AgentOutbox, AgentRun, AgentStep, Task
+    from uuid import UUID
+
+    settings = replace(repository.settings, conversations_enabled=True, agent_runtime_enabled=True,
+                       agent_runtime_v3_enabled=True, intelligent_planner_enabled=True,
+                       agent_memory_enabled=True, work_services_enabled=True)
+    repo = Repository(repository.sessions, settings)
+    agent = AgentRepository(repo.sessions, settings)
+    conversations = ConversationRepository(repo.sessions, settings)
+    dispatch = ConversationDispatchService(repo.sessions, settings, agent)
+    identity = owner(repo)
+    fact = MemoryRepository(repo.sessions, settings).create(
+        identity, MemoryFactCreate(namespace="project", key="selected", value="Synthetic selected fact."),
+    )
+    conv, _ = conversations.create(identity, ConversationCreate(title="Control contention"), "control-contention")
+    msg, _ = conversations.append_message(identity, conv["id"], MessageCreate(
+        text="Create a detailed report about quarterly sales", client_request_key="control-message",
+    ))
+    admitted, _ = dispatch.dispatch(
+        identity, conv["id"], msg["id"], expected_sequence=1,
+        memory_pins=[MemoryPin(fact_id=UUID(fact["id"]), expected_version=fact["version"])],
+    )
+    run_id = admitted["run_id"]
+    ordinal = agent.append_v3_step(identity, run_id, "report.create", msg["text"])
+    invocation = agent.invocation_for_step(run_id, ordinal)
+    child_id = None
+    if operation == "cancel_child":
+        agent.begin_invocation(run_id, ordinal)
+        task, _ = repo.create_task(
+            identity, TaskCreate(instruction=msg["text"], notes=msg["text"]),
+            "control-lock-child", enqueue=False, agent_run_id=run_id, agent_step_id=invocation["step_id"],
+        )
+        child_id = task["id"]
+        agent.link_invocation_resource(run_id, ordinal, "task", child_id)
+    before = agent.get(identity, run_id)
+    target = "cw_tasks" if child_id is not None else "cw_agent_runs"
+    engine = repo.sessions.kw["bind"]
+    worker_locked = Event()
+    control_attempted = Event()
+    release_worker = Event()
+    worker_thread, control_thread = [], []
+
+    def after_cursor(_conn, _cursor, statement, _params, _context, _many):
+        if (worker_thread and get_ident() == worker_thread[0] and target in statement
+                and "FOR UPDATE" in statement and not worker_locked.is_set()):
+            worker_locked.set()
+            assert release_worker.wait(15)
+
+    def before_cursor(_conn, _cursor, statement, _params, _context, _many):
+        if (control_thread and get_ident() == control_thread[0] and target in statement
+                and "FOR UPDATE" in statement):
+            control_attempted.set()
+
+    def worker_call():
+        worker_thread.append(get_ident())
+        if child_id is not None:
+            repo.fail(child_id, "synthetic_failure", "Synthetic worker failure.")
+        else:
+            agent.begin_invocation(run_id, ordinal)
+
+    def control_call(event_sequence):
+        if operation == "steer":
+            return dispatch.steer(identity, conv["id"], msg["id"], expected_sequence=1,
+                                  expected_steering_revision=0, instruction="Prioritize Bangla.")
+        return dispatch.cancel(identity, conv["id"], msg["id"], expected_sequence=1,
+                               expected_event_sequence=event_sequence)
+
+    def concurrent_control():
+        control_thread.append(get_ident())
+        return control_call(before["event_sequence"])
+
+    event.listen(engine, "after_cursor_execute", after_cursor)
+    event.listen(engine, "before_cursor_execute", before_cursor)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            pending_worker = pool.submit(worker_call)
+            try:
+                assert worker_locked.wait(15)
+                pending_control = pool.submit(concurrent_control)
+                assert control_attempted.wait(15)
+                release_worker.set()
+                with pytest.raises(CoworkerError) as denied:
+                    pending_control.result(timeout=15)
+                expected = "agent_steering_revision_conflict" if operation == "steer" else "agent_revision_conflict"
+                assert denied.value.code == expected and denied.value.status_code == 409
+                pending_worker.result(timeout=15)
+            finally:
+                release_worker.set()
+    finally:
+        event.remove(engine, "after_cursor_execute", after_cursor)
+        event.remove(engine, "before_cursor_execute", before_cursor)
+
+    after = agent.get(identity, run_id)
+    assert after["state"] == "running" and after["steering_revision"] == 0
+    with repo.sessions.begin() as db:
+        assert not db.get(AgentRun, run_id).cancel_requested
+        assert not db.get(AgentOutbox, run_id).delivered
+        assert db.get(AgentStep, invocation["step_id"]).state == "running"
+        # Neither the controller's owner lock nor its child locks leaked.
+        assert db.scalar(select(Account.id).where(Account.id == identity).with_for_update(nowait=True)) == identity
+        if child_id is not None:
+            child = db.get(Task, child_id)
+            assert child.state == "failed" and not child.cancel_requested
+            assert child.error_code == "synthetic_failure"
+        else:
+            assert agent.invocation_for_step(run_id, ordinal)["state"] == "running"
+    result = control_call(after["event_sequence"])
+    if operation == "steer":
+        assert result["steering_revision"] == 1
+    else:
+        assert result["state"] == "cancelled"
+        assert control_call(after["event_sequence"])["state"] == "cancelled"

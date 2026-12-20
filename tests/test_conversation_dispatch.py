@@ -652,3 +652,86 @@ def test_legacy_conversation_run_rejects_unsupported_live_steering(container):
             expected_steering_revision=0, instruction="A legacy plan cannot be changed live.",
         )
     assert unavailable.value.code == "agent_steering_unavailable"
+
+
+@pytest.mark.parametrize("operation", ["cancel", "steer", "cancel_child"])
+def test_conversation_mutation_maps_only_row_lock_contention_and_rolls_back(container, operation):
+    """SQLite fixture + PostgreSQL SQL compilation and injected lock exception.
+
+    The separate PostgreSQL integration test exercises actual row contention.
+    """
+    from sqlalchemy import event, Select
+    from sqlalchemy.dialects import postgresql
+    from sqlalchemy.exc import OperationalError
+    from psycopg.errors import DeadlockDetected, LockNotAvailable
+    from services.coworker.models import AgentStep, Task
+    from services.coworker.schemas import TaskCreate
+
+    owner, conv, conversations, dispatch = setup_v3(container, key="contention-" + operation)
+    msg = message(conversations, owner, conv)
+    admitted, _ = dispatch.dispatch(owner, conv["id"], msg["id"], expected_sequence=1)
+    run_id = admitted["run_id"]
+    child_id = None
+    if operation == "cancel_child":
+        ordinal = container.agent.append_v3_step(owner, run_id, "report.create", msg["text"])
+        container.agent.begin_invocation(run_id, ordinal)
+        invocation = container.agent.invocation_for_step(run_id, ordinal)
+        task, _ = container.repository.create_task(
+            owner, TaskCreate(instruction=msg["text"], notes=msg["text"]),
+            "contention-child", enqueue=False, agent_run_id=run_id, agent_step_id=invocation["step_id"],
+        )
+        child_id = task["id"]
+        container.agent.link_invocation_resource(run_id, ordinal, "task", child_id)
+    before = container.agent.get(owner, run_id)
+    engine = dispatch.sessions.kw["bind"]
+    target_table = "cw_tasks" if child_id is not None else "cw_agent_runs"
+    conflict_code = "agent_steering_revision_conflict" if operation == "steer" else "agent_revision_conflict"
+
+    def mutate():
+        if operation == "steer":
+            return dispatch.steer(owner, conv["id"], msg["id"], expected_sequence=1,
+                                  expected_steering_revision=0, instruction="Prioritize Bangla.")
+        return dispatch.cancel(owner, conv["id"], msg["id"], expected_sequence=1,
+                               expected_event_sequence=before["event_sequence"])
+
+    # Simulate precisely SQLSTATE 55P03 and a different database failure.
+    for injected in (LockNotAvailable("synthetic row contention"), DeadlockDetected("synthetic unrelated fault")):
+        observed = []
+
+        def inject(_conn, clause, _multiparams, _params, _execution_options):
+            if not isinstance(clause, Select) or clause._for_update_arg is None:
+                return
+            statement = str(clause.compile(dialect=postgresql.dialect()))
+            observed.append(statement)
+            if target_table in statement:
+                raise OperationalError(statement, {}, injected)
+
+        event.listen(engine, "before_execute", inject)
+        try:
+            if isinstance(injected, LockNotAvailable):
+                with pytest.raises(CoworkerError) as denied:
+                    mutate()
+                assert denied.value.code == conflict_code and denied.value.status_code == 409
+            else:
+                with pytest.raises(OperationalError) as denied:
+                    mutate()
+                assert denied.value.orig is injected
+        finally:
+            event.remove(engine, "before_execute", inject)
+        assert "cw_accounts" in observed[0] and "FOR UPDATE" in observed[0]
+        assert target_table in observed[-1] and "FOR UPDATE NOWAIT" in observed[-1]
+        after = container.agent.get(owner, run_id)
+        assert after["state"] == before["state"] and after["event_sequence"] == before["event_sequence"]
+        assert after["steering_revision"] == 0
+        with dispatch.sessions() as db:
+            assert not db.get(AgentRun, run_id).cancel_requested
+            assert not db.get(AgentOutbox, run_id).delivered
+            if child_id is not None:
+                assert not db.get(Task, child_id).cancel_requested
+                assert db.get(AgentStep, invocation["step_id"]).state == "running"
+    result = mutate()
+    if operation == "steer":
+        assert result["steering_revision"] == 1
+    else:
+        assert result["state"] == "cancelled"
+        assert mutate()["state"] == "cancelled"  # Historical terminal replay.
