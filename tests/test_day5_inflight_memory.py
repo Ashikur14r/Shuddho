@@ -598,12 +598,11 @@ def test_legacy_conversation_source_revocation_blocks_new_tool_invocation(contai
     assert container.agent.invocation_for_step(run_id, ordinal)["state"] == "prepared"
 
 
-@pytest.mark.parametrize("change", ["unchanged", "corrected"])
-def test_selected_memory_is_rechecked_at_research_reservation(container, change):
-    """A locally granted research child cannot reserve a fresh paid call after correction."""
+def _selected_memory_research_task(container):
+    """Build a local, explicitly granted reviewed research child with exact selected memory."""
     from dataclasses import replace
     from test_cw11_registry import REV_A, publish, worker
-    from services.coworker.models import AgentRun, AuditEvent
+    from services.coworker.models import AgentRun
     from services.coworker.reviewed_skill_registry import REVIEWED_RESEARCH_SKILL
     from services.coworker.schemas import TaskCreate, ResearchOptions
 
@@ -638,6 +637,15 @@ def test_selected_memory_is_rechecked_at_research_reservation(container, change)
         agent_run_id=run_id, agent_step_id=invocation["step_id"],
     )
     assert created and container.repository.step(task["id"], "search_attempt") is None
+    return alice, selected, task
+
+
+@pytest.mark.parametrize("change", ["unchanged", "corrected"])
+def test_selected_memory_is_rechecked_at_research_reservation(container, change):
+    """A locally granted research child cannot reserve a fresh paid call after correction."""
+    from services.coworker.models import AuditEvent
+
+    alice, selected, task = _selected_memory_research_task(container)
     if change == "corrected":
         _correct_selected_memory(container, alice, selected)
         with pytest.raises(CoworkerError) as denied:
@@ -656,3 +664,60 @@ def test_selected_memory_is_rechecked_at_research_reservation(container, change)
             AuditEvent.resource_id == task["id"], AuditEvent.action == "search_budget_reserved",
         )).all()
         assert len(reservations) == (0 if change == "corrected" else 1)
+
+
+@pytest.mark.parametrize("change_at", ["after_reservation", "during_provider", "after_checkpoint"])
+def test_selected_memory_research_dispatch_and_checkpoint_fences(container, monkeypatch, change_at):
+    """Do not dispatch on stale pins; preserve real settlement and historical replay."""
+    from research_samples import SimulatedResearch
+
+    alice, selected, task = _selected_memory_research_task(container)
+    task_id = task["id"]
+    search = SimulatedResearch(container.settings)
+    runner = DocumentRunner(container, FakeModel(), research=search)
+    if change_at == "after_reservation":
+        reserve = container.repository.reserve_search
+
+        def reserve_then_correct(task_id):
+            reserve(task_id)
+            _correct_selected_memory(container, alice, selected)
+
+        monkeypatch.setattr(container.repository, "reserve_search", reserve_then_correct)
+    elif change_at == "during_provider":
+        retrieve = search.retrieve
+
+        async def retrieve_then_correct(options):
+            result = await retrieve(options)  # Only httpx.MockTransport is used.
+            await asyncio.to_thread(_correct_selected_memory, container, alice, selected)
+            return result
+
+        monkeypatch.setattr(search, "retrieve", retrieve_then_correct)
+
+    if change_at == "after_checkpoint":
+        asyncio.run(runner.phase(task_id, "research"))
+        historical = container.repository.step(task_id, "research")
+        assert historical is not None and search.calls == 1
+        settlement = container.repository.step(task_id, "search_attempt")
+        _correct_selected_memory(container, alice, selected)
+        asyncio.run(runner.phase(task_id, "research"))
+        assert search.calls == 1
+        assert container.repository.step(task_id, "research") == historical
+        assert container.repository.step(task_id, "search_attempt") == settlement
+    else:
+        with pytest.raises(CoworkerError) as denied:
+            asyncio.run(runner.phase(task_id, "research"))
+        assert denied.value.code == "memory_pins_changed"
+        assert container.repository.step(task_id, "research") is None
+        settlement = container.repository.step(task_id, "search_attempt")
+        if change_at == "after_reservation":
+            assert search.calls == 0
+            assert settlement["state"] == "failed"
+            assert settlement["actual_credits"] == settlement["accounted_credits"] == 0
+        else:
+            assert search.calls == 1
+            assert settlement["state"] == "completed"
+            assert settlement["actual_credits"] == settlement["accounted_credits"] == 1
+        # No retry or new reservation after a reserved/settled search.
+        with pytest.raises(CoworkerError) as denied:
+            container.repository.reserve_search(task_id)
+        assert denied.value.code == "search_outcome_unknown"

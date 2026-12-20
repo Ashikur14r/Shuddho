@@ -1838,7 +1838,7 @@ class Repository:
         return documents
 
     # Below this boundary, calls are made only by the trusted worker/dispatcher.
-    def worker_task(self, task_id, check_live=True):
+    def worker_task(self, task_id, check_live=True, *, revalidate_admitted_context=False):
         with self.sessions() as db:
             task = db.get(Task, task_id)
             if task is None:
@@ -1880,6 +1880,10 @@ class Repository:
                         )
                     self._reviewed_research_worker_task(db, task)
             documents = self._task_source_documents(db, task)
+            if revalidate_admitted_context:
+                # A fresh external dispatch needs current authority, not just
+                # the earlier reservation. Do not add this to historical reads.
+                self._require_task_memory_pins(db, task)
             return {"id": task.id, "owner_id": task.owner_id, "instruction": task.instruction,
                     "workflow_version": task.workflow_version, "skill_id": task_skill_for_version(task.workflow_version).id,
                     "notes": task.notes, "output_language": task.output_language, "documents": documents,
@@ -1895,7 +1899,7 @@ class Repository:
             raise CoworkerError("task_terminal", "This task has already finished.", 409)
 
     def _lock_task_checkpoint(self, db, task_id, phase):
-        if phase in {"draft", "export", "complete"}:
+        if phase in {"research", "draft", "export", "complete"}:
             owner = db.scalar(select(Task.owner_id).where(
                 Task.id == task_id, Task.agent_run_id.is_not(None),
             ))
@@ -1942,7 +1946,7 @@ class Repository:
             completed = db.get(Step, (task_id, phase))
             if completed is not None:
                 return completed.output
-            if phase in {"draft", "export", "complete"}:
+            if phase in {"research", "draft", "export", "complete"}:
                 self._require_task_memory_pins(db, task)
             if task.phase != phase or task.state != "running":
                 self._event(db, task, "running", phase, message)
@@ -1954,7 +1958,7 @@ class Repository:
             self._check_live(task)
             existing = db.get(Step, (task_id, phase))
             if existing is None:
-                if phase in {"draft", "export"}:
+                if phase in {"research", "draft", "export"}:
                     self._require_task_memory_pins(db, task)
                 db.add(Step(task_id=task_id, phase=phase, output=output))
             return existing.output if existing else output

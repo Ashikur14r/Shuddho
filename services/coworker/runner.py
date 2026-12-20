@@ -92,11 +92,13 @@ class DocumentRunner:
         if isinstance(self.research_provider, TavilyResearchProvider):
             self.research_provider.configured()
         await asyncio.to_thread(self.repo.reserve_search, task["id"])
-        # The Agent grant may be revoked between phase entry and the paid
+        # The Agent grant or selected context may be revoked after the paid
         # reservation. Revalidate immediately before the provider call. A
         # denied pre-dispatch check consumed no search credits.
         try:
-            await asyncio.to_thread(self.repo.worker_task, task["id"])
+            await asyncio.to_thread(
+                self.repo.worker_task, task["id"], revalidate_admitted_context=True,
+            )
         except BaseException:
             await asyncio.shield(asyncio.to_thread(
                 self.repo.settle_search, task["id"], "failed", 0,
