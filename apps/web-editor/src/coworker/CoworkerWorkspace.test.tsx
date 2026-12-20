@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import React from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
-import CoworkerWorkspace from "./CoworkerWorkspace";
-import { WorkspaceError, type CoworkerClient, type WorkspaceManifest } from "./client";
+import CoworkerWorkspace, { TaskResult } from "./CoworkerWorkspace";
+import { WorkspaceError, type Artifact, type CoworkerClient, type CoworkerTask, type WorkspaceManifest } from "./client";
 
 test("Projects view uses the approved sidebar, recent chats, account footer and Activity & context control", async () => {
   const previousWindow = globalThis.window;
@@ -124,4 +124,56 @@ test("Coworker keeps the message composer visible when workspace profile metadat
     if (tree) await act(async () => tree!.unmount());
     globalThis.window = previousWindow;
   }
+});
+
+test("Task result aborts the previous owner's download and ignores its late failure", async () => {
+  const file: Artifact = { id: "20000000-0000-4000-8000-000000000001", filename: "private.pdf",
+    content_type: "application/pdf", byte_size: 1, sha256: "a".repeat(64) };
+  const task = { id: "task", state: "completed", artifacts: [file] } as CoworkerTask;
+  let oldSignal: AbortSignal | undefined;
+  let failOld!: (error: Error) => void;
+  const oldClient = { download: (_file: Artifact, signal?: AbortSignal) => {
+    oldSignal = signal;
+    return new Promise<void>((_resolve, reject) => { failOld = reject; });
+  } } as unknown as CoworkerClient;
+  let newDownloads = 0;
+  const nextClient = { download: async () => { newDownloads++; } } as unknown as CoworkerClient;
+  const component = (client: CoworkerClient) => <TaskResult task={task} client={client} revise={() => {}} />;
+  let tree!: ReactTestRenderer;
+  try {
+    await act(async () => { tree = create(component(oldClient)); });
+    let pending!: Promise<void>;
+    await act(async () => { pending = tree.root.findByProps({ "aria-label": "Downloads" }).findByType("button").props.onClick(); });
+    assert.ok(oldSignal, "a private download must be tied to its owner scope");
+    await act(async () => tree.update(component(nextClient)));
+    assert.equal(oldSignal.aborted, true);
+    await act(async () => { failOld(new Error("Previous owner failure")); await pending; });
+    assert.equal(tree.root.findAllByProps({ role: "alert" }).length, 0);
+    const button = tree.root.findByProps({ "aria-label": "Downloads" }).findByType("button");
+    assert.equal(button.props.disabled, false);
+    await act(async () => button.props.onClick());
+    assert.equal(newDownloads, 1);
+  } finally {
+    if (tree) await act(async () => tree.unmount());
+  }
+});
+
+test("Task result navigation aborts a pending download before the late response", async () => {
+  const file: Artifact = { id: "20000000-0000-4000-8000-000000000001", filename: "private.pdf",
+    content_type: "application/pdf", byte_size: 1, sha256: "a".repeat(64) };
+  const task = { id: "task", state: "completed", artifacts: [file] } as CoworkerTask;
+  let captured: AbortSignal | undefined;
+  let finish!: () => void;
+  const client = { download: (_file: Artifact, signal?: AbortSignal) => {
+    captured = signal;
+    return new Promise<void>(resolve => { finish = resolve; });
+  } } as unknown as CoworkerClient;
+  let tree!: ReactTestRenderer;
+  await act(async () => { tree = create(<TaskResult task={task} client={client} revise={() => {}} />); });
+  let pending!: Promise<void>;
+  await act(async () => { pending = tree.root.findByProps({ "aria-label": "Downloads" }).findByType("button").props.onClick(); });
+  await act(async () => tree.unmount());
+  assert.equal(captured?.aborted, true);
+  finish();
+  await pending;
 });

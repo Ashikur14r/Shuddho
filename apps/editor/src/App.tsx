@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import "./styles.css";
 import { type Session } from "@supabase/supabase-js";
 import { getRukhAuthClient } from "@rukh/auth";
@@ -86,6 +86,13 @@ export default function App() {
   const saveAttempt = useRef<SaveAttempt | null>(null);
   const previousUserId = useRef<string | null>(null);
   const activeUserId = useRef<string | null>(null);
+  const privateFileRequest = useRef<AbortController | null>(null);
+  const cancelPrivateFileRequest = useCallback(() => {
+    if (!privateFileRequest.current) return;
+    privateFileRequest.current.abort();
+    privateFileRequest.current = null;
+    setBusy("");
+  }, []);
   const draftGeneration = useRef(0);
   const currentEditorText = useRef("");
   const artifactQueryHandled = useRef(false);
@@ -126,6 +133,36 @@ export default function App() {
     },
   ) : null, [auth, session?.user.id]);
 
+  // Private file reads/downloads belong to the currently visible owner and
+  // view. Abort during commit, before a late response can start a download.
+  useLayoutEffect(() => {
+    if (privateFileRequest.current?.signal.aborted) cancelPrivateFileRequest();
+    window.addEventListener("pagehide", cancelPrivateFileRequest);
+    window.addEventListener("popstate", cancelPrivateFileRequest);
+    return () => {
+      privateFileRequest.current?.abort();
+      window.removeEventListener("pagehide", cancelPrivateFileRequest);
+      window.removeEventListener("popstate", cancelPrivateFileRequest);
+    };
+  }, [client, editorOpen, libraryView, originConversationId, originProjectId, cancelPrivateFileRequest]);
+
+  function beginPrivateFileRequest() {
+    if (!session || activeUserId.current !== session.user.id || privateFileRequest.current) return null;
+    const request = new AbortController();
+    privateFileRequest.current = request;
+    return request;
+  }
+
+  function currentPrivateFileRequest(request: AbortController) {
+    return privateFileRequest.current === request && !request.signal.aborted;
+  }
+
+  function finishPrivateFileRequest(request: AbortController) {
+    if (!currentPrivateFileRequest(request)) return;
+    privateFileRequest.current = null;
+    setBusy("");
+  }
+
   useEffect(() => {
     if (!auth) return;
     let alive = true;
@@ -145,7 +182,9 @@ export default function App() {
       if (!alive) return;
       const nextOwner = next?.user.id ?? null;
       if (activeUserId.current !== nextOwner) {
+        cancelPrivateFileRequest();
         activeUserId.current = nextOwner;
+        setNotice("");
         draftGeneration.current++;
         currentEditorText.current = "";
         setEditorText("");
@@ -161,7 +200,7 @@ export default function App() {
       setLibraryError("");
     });
     return () => { alive = false; data.subscription.unsubscribe(); };
-  }, [auth]);
+  }, [auth, cancelPrivateFileRequest]);
 
   useEffect(() => {
     const userId = session?.user.id ?? null;
@@ -460,7 +499,8 @@ export default function App() {
   async function openArtifact(artifactId: string, hints?: { conversationId: string | null; projectId: string | null }): Promise<boolean> {
     if (!client || busy) return false;
     if (editorText.trim() && saveStatus !== "Saved to workspace" && !window.confirm("Replace the text currently in the editor with this saved file?")) return false;
-    const userId = session?.user.id;
+    const request = beginPrivateFileRequest();
+    if (!request) return false;
     const generation = draftGeneration.current;
     setBusy(artifactId);
     setLibraryError("");
@@ -469,16 +509,17 @@ export default function App() {
     setHandoffError("");
     try {
       await requireEditorMetadata(client, "artifact", "Artifact opening is unavailable on this server.");
-      if (activeUserId.current !== userId || draftGeneration.current !== generation) return false;
-      const detail = await client.artifact(artifactId);
+      if (!currentPrivateFileRequest(request) || draftGeneration.current !== generation) return false;
+      const detail = await client.artifact(artifactId, request.signal);
+      if (!currentPrivateFileRequest(request) || draftGeneration.current !== generation) return false;
       if ((hints?.conversationId && hints.conversationId !== detail.origin.conversation_id)
         || (hints?.projectId && hints.projectId !== detail.origin.project_id)) {
         throw new Error("The requested conversation or project does not match this artifact's verified origin.");
       }
       const artifact = detail.artifact;
       if (isTextArtifact(artifact)) {
-        const content = await client.readTextArtifact(artifact);
-        if (activeUserId.current !== userId || draftGeneration.current !== generation) return false;
+        const content = await client.readTextArtifact(artifact, request.signal);
+        if (!currentPrivateFileRequest(request) || draftGeneration.current !== generation) return false;
         draftGeneration.current++;
         currentEditorText.current = content;
         lastSavedRecord.current = null;
@@ -511,16 +552,17 @@ export default function App() {
         setMobileLibraryOpen(false);
         setNotice(`Opened ${artifact.filename}. Save a new workspace copy to keep your edits; the original artifact is unchanged.`);
       } else {
-        await client.download(artifact);
+        await client.download(artifact, request.signal);
+        if (!currentPrivateFileRequest(request)) return false;
         setMobileLibraryOpen(false);
         setNotice(`Download started for ${artifact.filename}.`);
       }
       return true;
     } catch (error) {
-      if (activeUserId.current === userId) setLibraryError(error instanceof Error ? error.message : "The file could not be opened.");
+      if (currentPrivateFileRequest(request)) setLibraryError(error instanceof Error ? error.message : "The file could not be opened.");
       return false;
     } finally {
-      if (activeUserId.current === userId) setBusy("");
+      finishPrivateFileRequest(request);
     }
   }
 
@@ -571,7 +613,8 @@ export default function App() {
       return false;
     }
     if (editorText.trim() && saveStatus !== "Saved to workspace" && !window.confirm("Replace the text currently in the editor with this uploaded file?")) return false;
-    const userId = session?.user.id;
+    const request = beginPrivateFileRequest();
+    if (!request) return false;
     const generation = draftGeneration.current;
     setBusy(source.id);
     setDocumentsError("");
@@ -579,8 +622,8 @@ export default function App() {
     setSaveError("");
     setHandoffError("");
     try {
-      const content = await client.readTextDocument(source);
-      if (activeUserId.current !== userId || draftGeneration.current !== generation) return false;
+      const content = await client.readTextDocument(source, request.signal);
+      if (!currentPrivateFileRequest(request) || draftGeneration.current !== generation) return false;
       draftGeneration.current++;
       currentEditorText.current = content;
       lastSavedRecord.current = null;
@@ -606,38 +649,44 @@ export default function App() {
       setNotice("Opened " + source.filename + ". Save your changes as a new copy; the uploaded original remains unchanged.");
       return true;
     } catch (error) {
-      if (activeUserId.current === userId) setDocumentsError(error instanceof Error ? error.message : "The uploaded file could not be opened.");
+      if (currentPrivateFileRequest(request)) setDocumentsError(error instanceof Error ? error.message : "The uploaded file could not be opened.");
       return false;
     } finally {
-      if (activeUserId.current === userId) setBusy("");
+      finishPrivateFileRequest(request);
     }
   }
 
   async function downloadSourceDocument(source: SourceDocument) {
     if (!client || busy) return;
+    const request = beginPrivateFileRequest();
+    if (!request) return;
+    setNotice("");
     setBusy(source.id);
     setDocumentsError("");
     try {
-      await client.downloadSourceDocument(source);
-      setNotice("Download started for " + source.filename + ".");
+      await client.downloadSourceDocument(source, request.signal);
+      if (currentPrivateFileRequest(request)) setNotice("Download started for " + source.filename + ".");
     } catch (error) {
-      setDocumentsError(error instanceof Error ? error.message : "The uploaded file could not be downloaded.");
+      if (currentPrivateFileRequest(request)) setDocumentsError(error instanceof Error ? error.message : "The uploaded file could not be downloaded.");
     } finally {
-      setBusy("");
+      finishPrivateFileRequest(request);
     }
   }
 
   async function downloadArtifactFile(item: ArtifactItem) {
     if (!client || busy) return;
+    const request = beginPrivateFileRequest();
+    if (!request) return;
+    setNotice("");
     setBusy(item.artifact.id);
     setDocumentsError("");
     try {
-      await client.download(item.artifact);
-      setNotice("Download started for " + item.artifact.filename + ".");
+      await client.download(item.artifact, request.signal);
+      if (currentPrivateFileRequest(request)) setNotice("Download started for " + item.artifact.filename + ".");
     } catch (error) {
-      setDocumentsError(error instanceof Error ? error.message : "The generated file could not be downloaded.");
+      if (currentPrivateFileRequest(request)) setDocumentsError(error instanceof Error ? error.message : "The generated file could not be downloaded.");
     } finally {
-      setBusy("");
+      finishPrivateFileRequest(request);
     }
   }
 
@@ -877,7 +926,7 @@ export default function App() {
               <button className="rukh-library-close" ref={mobileLibraryCloseRef} type="button" aria-label="Close navigation" onClick={() => setMobileLibraryOpen(false)}>×</button>
             </div>
             <a href="/coworker" className="rukh-design-new rukh-editor-new-chat">+ New chat</a>
-            <WorkspaceNavigation active="writing" writingHref="/writing" onNavigate={view => window.location.assign("/coworker?view=" + encodeURIComponent(view))} />
+            <WorkspaceNavigation active="writing" writingHref="/writing" onNavigate={view => { cancelPrivateFileRequest(); window.location.assign("/coworker?view=" + encodeURIComponent(view)); }} />
             {!editorOpen && <nav className="rukh-writing-library-nav" aria-label="Writing Assistant document sections">
               <span className="rukh-writing-library-nav__label">DOCUMENTS</span>
               <button type="button" className={libraryView === "documents" ? "is-active" : ""} aria-current={libraryView === "documents" ? "page" : undefined}
