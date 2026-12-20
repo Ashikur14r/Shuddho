@@ -280,3 +280,53 @@ def test_email_revision_markers_do_not_admit_status_or_destructive_requests(goal
     route = qualify_agent_goal(goal, settings())
     assert route.execution == "unsupported"
     assert route.tools == []
+
+
+@pytest.mark.parametrize("goal", [
+    "মায়াকে ৩১ ডিসেম্বর ২০২৬-এর মধ্যে ৩০০ টাকা দেওয়ার কথা মনে করিয়ে দেওয়ার জন্য ইংরেজিতে একটি খসড়া লিখুন। পাঠাবেন না।",
+    "Write a draft in English to remind Maya to pay BDT 300 by 31 December 2026. Do not send.",
+    "Redacta un borrador en árabe para recordarle a Maya que pague 300 BDT antes del 31 de diciembre de 2026. No enviar.",
+])
+def test_unsent_reminder_draft_routes_to_private_document_not_automation(goal):
+    route = qualify_agent_goal(goal, settings())
+    assert route.execution == "agent_run"
+    assert route.capability == "document"
+    assert route.tools == ["document.create"]
+    assert route.consequential is False
+
+
+def test_private_reminder_draft_does_not_override_explicit_schedule():
+    route = qualify_agent_goal(
+        "প্রতিদিন মায়াকে টাকা দেওয়ার কথা মনে করিয়ে দেওয়ার জন্য একটি খসড়া লিখুন। পাঠাবেন না।",
+        settings(),
+    )
+    assert route.execution == "automation"
+    assert route.tools == []
+
+
+def test_private_reminder_draft_does_not_override_another_explicit_action():
+    route = qualify_agent_goal(
+        "Write a draft to remind Maya to pay 300 BDT. Do not send. Book a flight tomorrow.",
+        settings(),
+    )
+    assert route.execution == "transactions"
+    assert route.tools == []
+
+
+def test_private_reminder_draft_does_not_override_following_send_instruction():
+    route = qualify_agent_goal(
+        "Write a draft to remind Maya to pay BDT 300. Do not send yet. Send it tomorrow.",
+        settings(),
+    )
+    assert route.execution == "unsupported"
+    assert route.tools == []
+
+
+def test_private_reminder_draft_respects_disabled_work_service():
+    route = qualify_agent_goal(
+        "Write a draft to remind Maya to pay BDT 300. Do not send.",
+        replace(settings(), work_services_enabled=False),
+    )
+    assert route.execution == "unsupported"
+    assert route.reason_code == "capability_disabled"
+    assert route.tools == []

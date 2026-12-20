@@ -219,6 +219,35 @@ class ContextService:
                 and (version.expires_at is None or aware(version.expires_at) > utcnow())
             )
 
+    def selected_artifact_sources(self, owner: str, run_id: str) -> list[dict]:
+        """Read only the run's selected artifact inputs for artifact generation."""
+        run, sources = self._run_and_sources(owner, run_id)
+        artifacts = [source for source in sources if source.get("resource_type") == "artifact"]
+        if not run.input_artifacts:
+            return []
+        if not self.settings.context_retrieval_enabled:
+            raise CoworkerError("conversation_artifact_context_unavailable",
+                                "Selected artifact context is disabled.", 409)
+        if ([source["artifact_id"] for source in artifacts] != list(run.input_artifacts)
+                or any(source["state"] != "active" for source in artifacts)):
+            raise CoworkerError("context_sources_changed", "A selected artifact is unavailable or changed.", 409)
+        result = []
+        for source in artifacts:
+            text = read_verified_source(
+                storage=self.storage, object_key=source["object_key"],
+                byte_size=source["byte_size"], sha256=source["sha256"],
+                kind=source["kind"], max_chars=self.settings.max_source_chars,
+                is_current=lambda: self._source_current(owner, source),
+            )
+            result.append({
+                "id": source["artifact_id"],
+                "artifact_id": source["artifact_id"],
+                "label": filter_sensitive(source["label"])[0],
+                "text": filter_sensitive(text)[0],
+                "sha256": source["sha256"],
+            })
+        return result
+
     def _resolved(self, owner: str, run_id: str) -> dict:
         run, sources = self._run_and_sources(owner, run_id)
         memory = self.memory.context_for_run(owner, run_id)

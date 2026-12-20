@@ -138,12 +138,21 @@ class DocumentRunner:
             sources.extend(handoff["sources"])
         reviewed_brief = None
         steering_instructions = []
+        selected_artifact_sources = []
         if task.get("agent_run_id"):
             run_context = await asyncio.to_thread(
                 self.container.agent.worker_run, task["agent_run_id"],
             )
             if run_context.get("owner_id") != task["owner_id"]:
                 raise CoworkerError("task_run_scope", "The task's run could not be verified.", 404)
+            if run_context.get("artifact_ids"):
+                selected_artifact_sources = await asyncio.to_thread(
+                    self.container.context.selected_artifact_sources,
+                    task["owner_id"], task["agent_run_id"],
+                )
+                sources.extend(selected_artifact_sources)
+                if sum(len(source["text"]) for source in sources) > self.container.settings.max_source_chars:
+                    raise CoworkerError("source_too_large", "The combined source is too long. Select less source material.", 413)
             snapshot = run_context.get("reviewed_brief") or {}
             if snapshot:
                 raw_brief = snapshot.get("brief") if isinstance(snapshot, dict) else None
@@ -183,7 +192,7 @@ class DocumentRunner:
         model = (DeepSeekDraftModel(self.container.settings, self.model.transport, skill_id=skill.id)
                  if isinstance(self.model, DeepSeekDraftModel) else self.model)
         generation_context = {
-            "retrieval_used": bool(research or memory["facts"] or handoff["sources"]),
+            "retrieval_used": bool(research or memory["facts"] or handoff["sources"] or selected_artifact_sources),
             "tools_used": ["tavily.search"] if research else [],
         }
         prompt_task = task | ({"research": research["metadata"]} if research else {})

@@ -1608,6 +1608,10 @@ class Repository:
                             else SKILLS[request.skill_id].version
                         ),
                         deadline_at=utcnow() + timedelta(seconds=self.settings.task_timeout_seconds))
+            # Admission follows a separate Agent tool-claim transaction. A
+            # correction in that gap must not create a child, outbox or quota
+            # charge. Preserve existing idempotent task replay above.
+            self._require_task_memory_pins(db, task)
             db.add(task)
             db.flush()
             if reviewed_publication is not None:
@@ -1915,8 +1919,12 @@ class Repository:
         ).execution_options(populate_existing=True))
         if run is None:
             raise CoworkerError("task_run_scope", "The task's run could not be verified.", 409)
+        from .conversation_context import require_admitted_conversation_run_sources
         from .project_scope import require_admitted_briefing_sources
         require_admitted_briefing_sources(db, run)
+        # Conversation source validity is independent of the newer memory-pin
+        # contract; legacy admitted runs may also reference expiring artifacts.
+        require_admitted_conversation_run_sources(db, run)
         context = run.project_context or {}
         reviewed = run.reviewed_brief or {}
         if not isinstance(context, dict) or not isinstance(reviewed, dict):
@@ -1924,9 +1932,7 @@ class Repository:
         from .task_brief_schemas import MEMORY_BOUND_BRIEF_VERSION
         if "memory_pins" not in context and reviewed.get("schema_version") != MEMORY_BOUND_BRIEF_VERSION:
             return
-        from .conversation_context import require_admitted_conversation_run_sources
         from .memory_repository import require_current_memory_pins
-        require_admitted_conversation_run_sources(db, run)
         require_current_memory_pins(db, task.owner_id, task.workspace_id, context.get("memory_pins"), self.settings)
 
     def begin_phase(self, task_id, phase, message):

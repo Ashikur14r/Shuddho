@@ -20,7 +20,7 @@ from .conversation_context import require_admitted_conversation_run_sources
 from .errors import CoworkerError
 from .models import Account, ActionProposal, AgentCodeProposal, AgentCodeReview, AgentCheckpoint, AgentDecision, AgentEvent, AgentOutbox, AgentRun, AgentStep, Artifact, AuditEvent, BrowserCommand, BrowserSession, Connection, ConnectorReadGrant, ConnectorSnapshot, DailyUsage, Document, DocumentVersion, ExternalAction, ModelAttempt, PersonalGoal, SandboxExecution, SandboxSession, Step, Task, ToolInvocation, ToolReceipt, Workspace, utcnow
 from .project_scope import require_admitted_briefing_sources, validate_project_document_scope
-from .task_brief_schemas import TaskBrief
+from .task_brief_schemas import MEMORY_BOUND_BRIEF_VERSION, TaskBrief
 from .repository import aware, iso, not_found
 from .reviewed_skill_registry import WORKER_HEARTBEAT_TTL_SECONDS
 from .worker_claims import add_worker_claim, lock_running_worker
@@ -1995,6 +1995,14 @@ class AgentRepository:
             if row is not None:
                 row.delivered = True
 
+    def owner_for_cleanup(self, run_id: str) -> str:
+        """Resolve only trusted worker ownership; revocation must not block cleanup."""
+        with self.sessions() as db:
+            owner = db.scalar(select(AgentRun.owner_id).where(AgentRun.id == run_id))
+            if owner is None:
+                raise not_found()
+            return owner
+
     def worker_run(self, run_id: str) -> dict:
         with self.sessions() as db:
             run = db.get(AgentRun, run_id)
@@ -2663,6 +2671,22 @@ class AgentRepository:
                 ToolInvocation.state == "awaiting_approval",
             )) > 0
 
+    def _require_selected_memory_for_new_effect(self, db, run: AgentRun) -> None:
+        # Conversation source selection predates explicit memory pins and is
+        # independently revalidated for legacy admitted runs as well.
+        require_admitted_conversation_run_sources(db, run)
+        context = run.project_context or {}
+        reviewed = run.reviewed_brief or {}
+        if "memory_pins" not in context and reviewed.get("schema_version") != MEMORY_BOUND_BRIEF_VERSION:
+            return  # Legacy runs retain their original namespace semantics.
+        # The caller already holds the run lock, matching planner commit.
+        # Use the same row locks as planner and child-task publication. A
+        # successful earlier inference/receipt does not grant fresh authority
+        # after a selected fact is corrected, deleted or expired.
+        from .memory_repository import require_current_memory_pins
+        require_current_memory_pins(db, run.owner_id, run.workspace_id,
+                                    context.get("memory_pins"), self.settings)
+
     def begin_invocation(self, run_id: str, ordinal: int):
         with self.sessions.begin() as db:
             run = db.scalar(select(AgentRun).where(AgentRun.id == run_id).with_for_update())
@@ -2687,6 +2711,7 @@ class AgentRepository:
                 return
             if invocation.consequential or invocation.approval_required:
                 raise CoworkerError("approval_required", "This agent runtime cannot execute consequential tools yet.", 409)
+            self._require_selected_memory_for_new_effect(db, run)
             now = utcnow()
             invocation.state = "running"
             invocation.started_at = invocation.started_at or now
@@ -2827,6 +2852,10 @@ class AgentRepository:
                     "agent_run_closed", "This terminal Runtime v3 run cannot accept a late receipt.", 409,
                 )
             if db.get(ToolReceipt, invocation.id) is None:
+                # A provider action receipt must still record what actually
+                # occurred under its independent approval/reconciliation path.
+                if not (resource_type == "action" and invocation.consequential and invocation.approval_required):
+                    self._require_selected_memory_for_new_effect(db, run)
                 db.add(ToolReceipt(
                     invocation_id=invocation.id, run_id=run_id, owner_id=run.owner_id,
                     tool_name=invocation.tool_name, status="completed",
@@ -3110,6 +3139,10 @@ class AgentRepository:
                     "Runtime v3 cannot complete without verified successful tool results.",
                     409,
                 )
+            # Finalization is independently retried after the last decision;
+            # don't publish a newly completed run using invalidated memory.
+            # The historical completed-state replay already returned above.
+            self._require_selected_memory_for_new_effect(db, run)
             self._checkpoint(
                 db, run, "complete",
                 evidence={
