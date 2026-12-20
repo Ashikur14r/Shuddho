@@ -596,3 +596,63 @@ def test_legacy_conversation_source_revocation_blocks_new_tool_invocation(contai
         container.agent.begin_invocation(run_id, ordinal)
     assert denied.value.code == "context_sources_changed"
     assert container.agent.invocation_for_step(run_id, ordinal)["state"] == "prepared"
+
+
+@pytest.mark.parametrize("change", ["unchanged", "corrected"])
+def test_selected_memory_is_rechecked_at_research_reservation(container, change):
+    """A locally granted research child cannot reserve a fresh paid call after correction."""
+    from dataclasses import replace
+    from test_cw11_registry import REV_A, publish, worker
+    from services.coworker.models import AgentRun, AuditEvent
+    from services.coworker.reviewed_skill_registry import REVIEWED_RESEARCH_SKILL
+    from services.coworker.schemas import TaskCreate, ResearchOptions
+
+    alice, _, conversation, conversations, dispatch, selected, _, _ = seeded(container)
+    settings = replace(dispatch.settings, source_revision=REV_A, research_services_enabled=True,
+                       agent_reviewed_research_skill_enabled=True)
+    container.settings = container.repository.settings = container.agent.settings = dispatch.settings = settings
+    worker(container, REV_A)
+    publication = "day5_synthetic_research_v1"
+    publish(container, publication)
+    container.repository.select_reviewed_skill(
+        REVIEWED_RESEARCH_SKILL, publication, actor_reference="day5-test-operator",
+        reason="Local research boundary regression fixture", worker_source_revision=REV_A,
+    )
+    msg = message(conversations, alice, conversation, "Research public project release evidence.")
+    admitted, _ = dispatch.dispatch(alice, conversation["id"], msg["id"], expected_sequence=1,
+                                    memory_pins=[pin(selected)], output_language="en")
+    run_id = admitted["run_id"]
+    # Conversation dispatch currently has no reviewed-research grant. Simulate
+    # the explicit server-owned grant required by CW11, not a public bypass.
+    with container.repository.sessions.begin() as db:
+        db.get(AgentRun, run_id).tool_allowlist = ["research.search"]
+    ordinal = container.agent.append_v3_step(alice, run_id, "research.search", msg["text"])
+    container.agent.begin_invocation(run_id, ordinal)
+    invocation = container.agent.invocation_for_step(run_id, ordinal)
+    args = invocation["arguments"]
+    task, created = container.repository.create_task(
+        alice, TaskCreate(skill_id="research", instruction=args["instruction"], notes=args["notes"],
+                          document_ids=args["document_ids"], output_language=args["output_language"],
+                          research=ResearchOptions(query=args["query"], time_range=args["time_range"])),
+        f"agent:{run_id}:{ordinal}", enqueue=False,
+        agent_run_id=run_id, agent_step_id=invocation["step_id"],
+    )
+    assert created and container.repository.step(task["id"], "search_attempt") is None
+    if change == "corrected":
+        _correct_selected_memory(container, alice, selected)
+        with pytest.raises(CoworkerError) as denied:
+            container.repository.reserve_search(task["id"])
+        assert denied.value.code == "memory_pins_changed"
+        assert container.repository.step(task["id"], "search_attempt") is None
+    else:
+        container.repository.reserve_search(task["id"])
+        assert container.repository.step(task["id"], "search_attempt")["state"] == "reserved"
+        # Settlement remains possible for a legitimately reserved operation.
+        _correct_selected_memory(container, alice, selected)
+        container.repository.settle_search(task["id"], "completed", 1)
+        assert container.repository.step(task["id"], "search_attempt")["actual_credits"] == 1
+    with container.repository.sessions() as db:
+        reservations = db.scalars(select(AuditEvent).where(
+            AuditEvent.resource_id == task["id"], AuditEvent.action == "search_budget_reserved",
+        )).all()
+        assert len(reservations) == (0 if change == "corrected" else 1)

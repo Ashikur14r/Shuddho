@@ -1995,6 +1995,10 @@ class Repository:
                     raise CoworkerError(
                         "skill_run_scope", "The owning Agent run is unavailable.", 409,
                     )
+            # Match other child checkpoints: acquire the account FK reference
+            # before the task lock, then validate pinned facts under row locks.
+            if existing.agent_run_id is not None and not lock_account_reference(db, existing.owner_id):
+                raise not_found()
             task = db.scalar(select(Task).where(Task.id == task_id).with_for_update())
             self._check_live(task)
             if task.workflow_version not in {"work_research_v1", REVIEWED_RESEARCH_WORKFLOW_VERSION}:
@@ -2009,6 +2013,7 @@ class Repository:
                 )
             if db.get(Step, (task_id, "search_attempt")):
                 raise CoworkerError("search_outcome_unknown", "The previous search could not be recovered. Create a new task to search again.", 409)
+            self._require_task_memory_pins(db, task)
             db.add(Step(task_id=task_id, phase="search_attempt", output={
                 "provider": self.settings.search_provider, "state": "reserved", "reserved_credits": 1,
                 "actual_credits": None, "accounted_credits": 1,
