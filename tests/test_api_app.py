@@ -383,6 +383,24 @@ def test_cors_preflight_allows_vercel_frontend_origin() -> None:
     assert response.status_code == 200
     assert response.headers["access-control-allow-origin"] == "https://shuddho-web-editor.vercel.app"
 
+@pytest.mark.parametrize("origin,expected", [
+    ("https://rukhai.vercel.app", 200),
+    ("https://rukhai.vercel.app.attacker.example", 400),
+    ("https://rukhai-preview.vercel.app", 400),
+])
+def test_live_branded_frontend_cors_preflight(origin, expected):
+    response = client.options(
+        "/api/check",
+        headers={"Origin": origin, "Access-Control-Request-Method": "POST",
+                 "Access-Control-Request-Headers": "content-type,authorization"},
+    )
+    assert response.status_code == expected
+    if expected == 200:
+        assert response.headers["access-control-allow-origin"] == origin
+    else:
+        assert "access-control-allow-origin" not in response.headers
+
+
 def test_cors_preflight_allows_patch_for_conversation_rename() -> None:
     response = client.options(
         "/api/v1/conversations/00000000-0000-0000-0000-000000000001",
@@ -627,6 +645,7 @@ def test_parse_allowed_origins_can_include_production_frontend_origin() -> None:
         "http://127.0.0.1:5173",
         "http://localhost:5173",
         "https://shuddho-web-editor.vercel.app",
+        "https://rukhai.vercel.app",
     ]
 
 
@@ -639,6 +658,7 @@ def test_parse_allowed_origins_supports_trycloudflare_origin() -> None:
         "http://127.0.0.1:5173",
         "http://localhost:5173",
         "https://shuddho-web-editor.vercel.app",
+        "https://rukhai.vercel.app",
         "https://random-name.trycloudflare.com",
     ]
 
@@ -654,6 +674,7 @@ def test_parse_allowed_origins_keeps_default_frontend_origin_when_env_lists_only
         "http://127.0.0.1:5173",
         "http://localhost:5173",
         "https://shuddho-web-editor.vercel.app",
+        "https://rukhai.vercel.app",
     ]
 
 
