@@ -171,6 +171,32 @@ def test_verified_ci_failure_requests_one_correction_and_no_automatic_edit(sessi
         feedback(host, replace(item, run_attempt=3))
 
 
+def test_reviewed_correction_cannot_create_a_second_draft_for_the_same_repair(sessions):
+    host = Host(sessions)
+    assert host.run().pull_request_number == 87
+    assert feedback(host, ci_failure(host)) == "correction_pending"
+    exp = host.intake.get("alice", host.eid)
+    correction = str(uuid4())
+    host.intake.register_candidate("alice", host.eid, correction, "9" * 64, exp["baseline"])
+    for i, state in enumerate(("coding", "testing", "evaluation_pending", "evaluation_passed", "review_pending")):
+        host.intake.checkpoint("alice", host.eid, correction, i, state, str(i + 1) * 64)
+    c = replace(host.handoff.candidate, candidate_id=correction, patch_sha256="9" * 64, head_sha="c" * 40,
+                changes=(FileChange(host.path, "2" * 64, "5" * 64),))
+    review = replace(host.review, candidate_sha256=candidate_sha256(c))
+    host.handoff = prepare_handoff(c, review, permitted_paths=(host.path,), observed_changes=c.changes,
+                                   observed_parent_sha=c.base_sha, now=NOW)
+    # All-state PR inventory is scoped to the *new* branch: the earlier draft
+    # still exists, but it is absent from this valid readback.
+    host.snapshot = replace(host.snapshot, branch_sha=c.head_sha, changes=c.changes, pull_requests=())
+    host.draft = replace(host.draft, number=88, head_ref=host.handoff.branch, head_sha=c.head_sha)
+    with pytest.raises(CoworkerError, match="Experiment already has a draft publication"):
+        host.run()
+    exp = host.intake.get("alice", host.eid)
+    assert len(host.writes) == 1
+    assert exp["candidates"][0]["publication"]["pull_request_number"] == 87
+    assert "publication" not in exp["candidates"][1]
+
+
 @pytest.mark.parametrize("change", [
     {"failed_jobs": ("governance-audit",)}, {"failed_jobs": ()}, {"run_attempt": True},
     {"pull_request_number": 88}, {"candidate_sha256": "9" * 64}, {"workflow_conclusion": "success"},
