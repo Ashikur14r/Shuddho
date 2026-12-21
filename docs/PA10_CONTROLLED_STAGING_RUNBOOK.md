@@ -258,6 +258,7 @@ export SHUDDHO_STAGING_ALLOW_PROACTIVE_READ_EVENTS=true
 export SHUDDHO_STAGING_SYNTHETIC_ACCOUNT=true
 export SHUDDHO_STAGING_SYNTHETIC_ACCOUNT_LABEL="<non-sensitive synthetic account label>"
 export SHUDDHO_STAGING_EXPECTED_ENVIRONMENT="<exact non-production runtime environment>"
+export SHUDDHO_STAGING_EXPECTED_SOURCE_REVISION="<full approved Package 01 source SHA>"
 export SHUDDHO_STAGING_DEPLOYMENT_REFERENCE="<reviewed deployment/platform reference>"
 export SHUDDHO_STAGING_API_BASE_URL="https://<staging-api-origin>"
 export SHUDDHO_STAGING_TOKEN_A="<synthetic staging account token>"

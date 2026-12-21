@@ -4110,3 +4110,154 @@ def test_briefing_completion_replay_uses_admitted_profile(
         assert notices[0].occurrence_id == accepted["occurrence_id"]
         assert notices[0].kind == "automation_completed"
         assert notices[0].title == "Briefing ready"
+
+
+@pytest.fixture
+def weekly_read_review(weekly_review, automation_container):
+    """A reviewed weekly project briefing with a synthetic read-only calendar."""
+    from test_connector_reads import connect_read, create_grant, enable_reads
+
+    client, auth, body, _due = weekly_review
+    enable_reads(automation_container)
+    with automation_container.repository.sessions.begin() as db:
+        owner = db.scalar(select(Account.id).where(Account.subject == "alice"))
+        version = db.scalar(select(DocumentVersion).where(DocumentVersion.document_id == body["document_ids"][0]))
+        source = b"Approved weekly Spanish briefing source."
+        version.byte_size = len(source)
+        version.sha256 = hashlib.sha256(source).hexdigest()
+        object_key = version.object_key
+    automation_container.storage.put(object_key, source, "text/plain")
+    grant = create_grant(automation_container, owner, connect_read(automation_container, owner, "calendar_read"))
+    reads = automation_container.connector_reads
+    asyncio.run(reads.sync(owner, grant["id"], force_full=True))
+    subscription = asyncio.run(reads.subscribe(owner, grant["id"]))
+    response = client.post(WEEKLY_BRIEFING_URL, headers=auth, json={**body, "calendar_grant_id": grant["id"]})
+    assert response.status_code == 201, response.text
+    return response.json(), owner, grant["id"], subscription["id"]
+
+
+def test_weekly_expired_calendar_subscription_cannot_admit_occurrence(weekly_read_review, automation_container):
+    from services.coworker.models import ConnectorSubscription
+
+    automation, owner, _grant_id, subscription_id = weekly_read_review
+    with automation_container.repository.sessions.begin() as db:
+        db.get(ConnectorSubscription, subscription_id).expires_at = utcnow() - timedelta(seconds=1)
+    result = automation_container.automations.accept_occurrence(automation["id"], automation["revision"], utcnow())
+    assert result["state"] == "blocked" and result["run_id"] is None, result
+    with automation_container.repository.sessions() as db:
+        assert db.scalar(select(func.count()).select_from(AgentRun).where(AgentRun.owner_id == owner)) == 0
+        assert db.scalar(select(func.count()).select_from(Notification).where(Notification.automation_id == automation["id"])) == 0
+
+
+@pytest.mark.parametrize("revocation", ["grant", "expiry", "subscription", "disabled"])
+def test_admitted_weekly_calendar_authority_rechecked_before_new_effects(
+    weekly_read_review, automation_container, revocation,
+):
+    from services.coworker.models import Artifact, ConnectorReadGrant, ConnectorSubscription, Task
+    from services.coworker.schemas import TaskCreate
+
+    automation, owner, grant_id, subscription_id = weekly_read_review
+    occurrence = automation_container.automations.accept_occurrence(automation["id"], automation["revision"], utcnow())
+    assert occurrence["state"] == "accepted", occurrence
+    run_id = occurrence["run_id"]
+    # The planner was entitled to original context, so authority must still
+    # be checked after inference when a child task publishes private output.
+    automation_container.context.planner_context(owner, run_id)
+    task, _ = automation_container.repository.create_task(
+        owner, TaskCreate(instruction="Prepare the reviewed private briefing.", skill_id="daily_plan", output_language="es-MX"),
+        f"agent:{run_id}:1", enqueue=False, agent_run_id=run_id,
+    )
+    if revocation == "disabled":
+        settings = replace(automation_container.settings, connector_reads_enabled=False)
+        automation_container.context.settings = settings
+        automation_container.repository.settings = settings
+        automation_container.agent.settings = settings
+    elif revocation == "grant":
+        automation_container.connector_reads.repo.revoke(owner, grant_id)
+    else:
+        with automation_container.repository.sessions.begin() as db:
+            if revocation == "expiry":
+                db.get(ConnectorReadGrant, grant_id).expires_at = utcnow() - timedelta(seconds=1)
+            else:
+                db.get(ConnectorSubscription, subscription_id).state = "revoked"
+
+    body = b"Private synthetic calendar-dependent output"
+    object_key = f"{owner}/outputs/{task['id']}/briefing.txt"
+    automation_container.storage.put(object_key, body, "text/plain")
+    with pytest.raises(CoworkerError) as context_error:
+        automation_container.context.planner_context(owner, run_id)
+    assert context_error.value.code == "briefing_source_revoked"
+    with pytest.raises(CoworkerError) as reservation_error:
+        automation_container.agent.reserve_planner(run_id, 64)
+    assert reservation_error.value.code == "briefing_source_revoked"
+    with pytest.raises(CoworkerError) as publication_error:
+        automation_container.repository.complete(task["id"], [{
+            "filename": "briefing.txt", "content_type": "text/plain",
+            "object_key": object_key, "sha256": hashlib.sha256(body).hexdigest(), "byte_size": len(body),
+        }])
+    assert publication_error.value.code == "briefing_source_revoked"
+    with automation_container.repository.sessions() as db:
+        assert db.get(AgentRun, run_id).planner_calls == 0
+        assert db.get(Task, task["id"]).state != "completed"
+        assert db.scalar(select(func.count()).select_from(Artifact).where(Artifact.task_id == task["id"])) == 0
+        assert db.scalar(select(func.count()).select_from(Notification).where(Notification.automation_id == automation["id"])) == 0
+        assert db.scalar(select(func.count()).select_from(ExternalAction).where(ExternalAction.owner_id == owner)) == 0
+
+
+def test_weekly_calendar_revoked_between_reservation_and_run_commit(
+    weekly_read_review, automation_container, monkeypatch,
+):
+    from services.coworker.models import ConnectorSubscription
+
+    automation, owner, _grant_id, subscription_id = weekly_read_review
+    create = automation_container.agent.create
+
+    def revoke_before_create(*args, **kwargs):
+        with automation_container.repository.sessions.begin() as db:
+            db.get(ConnectorSubscription, subscription_id).state = "revoked"
+        return create(*args, **kwargs)
+
+    monkeypatch.setattr(automation_container.agent, "create", revoke_before_create)
+    result = automation_container.automations.accept_occurrence(automation["id"], automation["revision"], utcnow())
+    assert result["state"] == "blocked" and result["run_id"] is None, result
+    with automation_container.repository.sessions() as db:
+        assert db.scalar(select(func.count()).select_from(AgentRun).where(AgentRun.owner_id == owner)) == 0
+        assert db.scalar(select(func.count()).select_from(AgentOutbox).join(AgentRun).where(AgentRun.owner_id == owner)) == 0
+
+
+def test_weekly_calendar_selection_edit_does_not_broaden_next_run(
+    weekly_read_review, automation_container, weekly_review,
+):
+    """The scope and language of a committed run remain pinned to its review."""
+    automation, owner, grant_id, _subscription_id = weekly_read_review
+    client, auth, _body, _due = weekly_review
+    first_due = utcnow()
+    first = automation_container.automations.accept_occurrence(automation["id"], automation["revision"], first_due)
+    assert first["state"] == "accepted", first
+    response = client.patch(f'/api/v1/automations/{automation["id"]}', headers=auth, json={
+        "expected_revision": automation["revision"], "output_language": "ar", "connector_read_grant_ids": [],
+    })
+    assert response.status_code == 200, response.text
+    changed = response.json()
+    # Editing a future schedule is not a provider revocation: old runs retain
+    # precisely their admitted scope, while new occurrences use no calendar.
+    with automation_container.repository.sessions.begin() as db:
+        old_run = db.get(AgentRun, first["run_id"])
+        assert old_run.connector_read_grant_ids == [grant_id]
+        assert old_run.output_language == "es-MX"
+        pinned = list(old_run.input_versions)
+        old_run.state = "completed"
+    second = automation_container.automations.accept_occurrence(
+        automation["id"], changed["revision"], first_due + timedelta(seconds=1),
+    )
+    assert second["state"] == "accepted", second
+    with automation_container.repository.sessions() as db:
+        old = db.get(AgentRun, first["run_id"])
+        new = db.get(AgentRun, second["run_id"])
+        assert old.input_versions == pinned == new.input_versions
+        assert old.connector_read_grant_ids == [grant_id] and old.output_language == "es-MX"
+        assert new.connector_read_grant_ids == [] and new.output_language == "ar"
+        assert old.action_ids == new.action_ids == []
+        assert new.owner_id == owner
+    replay = automation_container.automations.accept_occurrence(automation["id"], automation["revision"], first_due)
+    assert replay["replayed"] and replay["run_id"] == first["run_id"]

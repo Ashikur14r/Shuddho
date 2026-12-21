@@ -1810,7 +1810,7 @@ class Repository:
             ))
             if parent is None:
                 raise CoworkerError("task_run_scope", "The task's run could not be verified.", 409)
-            require_admitted_briefing_sources(db, parent)
+            require_admitted_briefing_sources(db, parent, self.settings)
         now = utcnow()
         documents = []
         for version_id in task.input_versions or []:
@@ -1925,7 +1925,7 @@ class Repository:
             raise CoworkerError("task_run_scope", "The task's run could not be verified.", 409)
         from .conversation_context import require_admitted_conversation_run_sources
         from .project_scope import require_admitted_briefing_sources
-        require_admitted_briefing_sources(db, run)
+        require_admitted_briefing_sources(db, run, self.settings)
         # Conversation source validity is independent of the newer memory-pin
         # contract; legacy admitted runs may also reference expiring artifacts.
         require_admitted_conversation_run_sources(db, run)

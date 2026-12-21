@@ -300,3 +300,20 @@ def test_proactive_history_digest_binds_observed_request_scope():
     second = adapters.proactive(**CASE, **args)
     assert first["passed"] and not second["passed"]
     assert first["fixture_sha256"] != second["fixture_sha256"]
+
+
+@pytest.mark.parametrize("with_functional_failure", [False, True])
+def test_fly_rejects_baseline_execution_errors(with_functional_failure):
+    args = fly_inputs()
+    baseline = args["baseline"]["result"]["repository_test"]
+    baseline.update(failures=0, errors=1)
+    baseline["cases"][0]["exit_code"] = 1
+    if with_functional_failure:
+        args["case_ids"].append("functional")
+        for report, passed in ((baseline, False), (args["candidate"]["result"]["repository_test"], True)):
+            report.update(tests_run=2, declared_cases=2, failures=int(not passed))
+            report["cases"].append({"id": "functional", "passed": passed, "exit_code": 0})
+    evidence = adapters.fly(**CASE, **args)
+    assert not evidence["checks"]["original_failure"]
+    assert evidence["checks"]["candidate_pass"]
+    assert not evidence["passed"]

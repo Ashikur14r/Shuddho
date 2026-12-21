@@ -1075,6 +1075,11 @@ class AgentRepository:
                 # Commit the occurrence link, required notice and dispatch together.
                 # A finalizer error rolls back this entire transaction.
                 automation, occurrence = admission
+                # Reservation and final admission are separate transactions.
+                # Never commit a new run/outbox after a connected read or
+                # project source was revoked in that gap. Historical replays
+                # have already returned the existing run above.
+                require_admitted_briefing_sources(db, run, self.settings)
                 finalize_automation(db, automation, occurrence, run)
             return self._dto(db, run), True
 
@@ -1420,7 +1425,7 @@ class AgentRepository:
                 )
             if db.scalar(select(Account.id).where(Account.id == run.owner_id).with_for_update()) is None:
                 raise not_found()
-            require_admitted_briefing_sources(db, run)
+            require_admitted_briefing_sources(db, run, self.settings)
             goal_remaining = self._goal_planner_tokens_remaining(db, run, lock=True)
             if goal_remaining is not None and reserve_tokens > goal_remaining:
                 raise CoworkerError(
@@ -2637,7 +2642,7 @@ class AgentRepository:
             # or explicitly pinned memory version. Recheck before retaining a
             # *new* model decision; already-committed decisions replay above.
             require_admitted_conversation_run_sources(db, run)
-            require_admitted_briefing_sources(db, run, lock_owner=True)
+            require_admitted_briefing_sources(db, run, self.settings, lock_owner=True)
             project_context = run.project_context or {}
             if "memory_pins" in project_context:
                 # Import locally to preserve the existing repository dependency
@@ -2750,6 +2755,7 @@ class AgentRepository:
         # Conversation source selection predates explicit memory pins and is
         # independently revalidated for legacy admitted runs as well.
         require_admitted_conversation_run_sources(db, run)
+        require_admitted_briefing_sources(db, run, self.settings, lock_owner=True)
         context = run.project_context or {}
         reviewed = run.reviewed_brief or {}
         if "memory_pins" not in context and reviewed.get("schema_version") != MEMORY_BOUND_BRIEF_VERSION:

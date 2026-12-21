@@ -164,6 +164,8 @@ def _fly_receipt(execution, case_ids, manifest_sha256, plan_sha256, *, passed):
     failures = sum(row["exit_code"] == 0 and not row["passed"] for row in rows)
     errors = sum(row["exit_code"] != 0 for row in rows)
     counts = dict(tests_run=len(rows), declared_cases=len(rows), failures=failures, errors=errors, skipped=0)
+    # A failed execution is not a reproduced functional mismatch. Both trials
+    # must execute the protected cases without errors.
     return (
         execution["kind"] == "repository_test" and execution["test_profile"] == receipt["profile"] == "python_stdio_v1"
         and receipt["version"] == 2 and execution["state"] == ("succeeded" if passed else "failed")
@@ -176,7 +178,7 @@ def _fly_receipt(execution, case_ids, manifest_sha256, plan_sha256, *, passed):
         and _sha(manifest_sha256) and receipt["case_manifest_sha256"] == manifest_sha256
         and _sha(plan_sha256) and receipt["plan_sha256"] == plan_sha256
         and all(type(receipt[k]) is int and receipt[k] == v for k, v in counts.items())
-        and (failures + errors == 0) is passed
+        and errors == 0 and (failures == 0) is passed
         and receipt["outcome"] == ("passed" if passed else "failed")
         and type(result["exit_code"]) is int and (result["exit_code"] == 0) is passed
         and all(isinstance(result[stream], str) and sha256(result[stream].encode()).hexdigest() == result[stream + "_sha256"]
