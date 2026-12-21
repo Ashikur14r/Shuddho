@@ -27,11 +27,14 @@ NETLINK, as required by `network: none`. It also denies the three `io_uring`
 entry points because that interface can create sockets independently.
 
 The profile allows bubblewrap's fixed staging tmpfs, approved Python/runtime and
-private snapshot binds, read-only remounts, and two root pivots. Its capability
-rules do not grant host capabilities: bubblewrap obtains only capabilities in
-its new user namespace. Docker's proc/sys denials remain. A setup path or
-operation outside the profile fails closed and must be reviewed from actual
-bounded CI diagnostics before any rule is added.
+private snapshot binds, read-only remounts, and two root pivots. Bubblewrap 0.12
+also binds `/oldroot/proc/` to the temporary staging root's `/proc/` to resolve
+its file-descriptor-based mounts; that staging root is detached at the second
+pivot. The profile's capability rules do not grant host capabilities:
+bubblewrap obtains only capabilities in its new user namespace. Docker's
+proc/sys denials remain. A setup path or operation outside the profile fails
+closed and must be reviewed from actual bounded CI diagnostics before any rule
+is added.
 
 ## Candidate boundary
 
@@ -39,8 +42,9 @@ Bubblewrap retains separate user, PID, IPC, network, UTS and mount namespaces,
 clears the environment, and mounts only the reviewed snapshot and minimal Python
 runtime. Candidate `/proc` is an empty directory. Mounting a fresh procfs inside
 Docker can be rejected by the kernel when Docker masks outer proc entries;
-binding the supervisor's procfs would expose its processes. Neither workaround
-is used. Programs requiring procfs inspection are outside this Python profile.
+binding the supervisor's procfs into the candidate would expose its processes.
+Neither workaround is used: the setup-only bind is not into `/newroot/proc/`.
+Programs requiring procfs inspection are outside this Python profile.
 
 After all binds, `/dev/pts`, `/dev`, and `/` are remounted read-only separately.
 The remount operation is nonrecursive, so the separate `/tmp` scratch bind stays
@@ -106,6 +110,7 @@ unverified even when these controlled isolation fixtures pass.
 
 - [Docker per-container AppArmor loading and selection](https://docs.docker.com/engine/security/apparmor/).
 - [Docker's upstream default profile](https://github.com/moby/profiles/blob/main/apparmor/template.go), whose proc/sys and peer restrictions are preserved here.
+- [Bubblewrap 0.12 staging-root setup and detachment](https://github.com/containers/bubblewrap/blob/v0.12.0/bubblewrap.c#L3065-L3108); the Debian [CVE-2026-87766 security tracker](https://security-tracker.debian.org/tracker/CVE-2026-87766) records the fix in 0.12.0.
 - [Bubblewrap 0.8 source](https://github.com/containers/bubblewrap/blob/v0.8.0/bubblewrap.c) and [bind/remount implementation](https://github.com/containers/bubblewrap/blob/v0.8.0/bind-mount.c).
 - [Bubblewrap loopback setup](https://github.com/containers/bubblewrap/blob/v0.8.0/network.c), including its raw `NETLINK_ROUTE` socket, and [Linux io_uring socket implementation](https://github.com/torvalds/linux/blob/master/io_uring/net.c).
 - [Debian bookworm bubblewrap manual](https://manpages.debian.org/bookworm/bubblewrap/bwrap.1.en.html), including nonrecursive `--remount-ro` and `--disable-userns` behavior.

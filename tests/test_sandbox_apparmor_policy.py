@@ -244,6 +244,20 @@ def test_actual_image_entry_fails_without_verified_host_mount():
     assert not result.stdout
 
 
+def test_bubblewrap_staging_proc_bind_does_not_mount_candidate_procfs():
+    source = (POLICY_DIR / "sandbox-worker.apparmor").read_text()
+    rules = [line.split("#", 1)[0].strip() for line in source.splitlines()]
+    staging_bind = "mount options=(rw, silent, rbind) /oldroot/proc/ -> /proc/,"
+    # The only proc mount is on the temporary setup root. Neither a fresh
+    # procfs nor a bind into /newroot (the candidate root) may be allowed.
+    assert [
+        rule for rule in rules
+        if rule.startswith("mount ") and ("/proc" in rule or "fstype=proc" in rule)
+    ] == [staging_bind]
+    assert rules.index("pivot_root oldroot=/tmp/oldroot/ /tmp/,") < rules.index(staging_bind)
+    assert rules.index(staging_bind) < rules.index("pivot_root oldroot=/newroot/ /newroot/,")
+
+
 def test_selected_real_profile_compiles_without_downgraded_rules(tmp_path):
     parser = os.environ.get("SHUDDHO_TEST_APPARMOR_PARSER") or shutil.which("apparmor_parser")
     if not parser:

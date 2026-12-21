@@ -25,12 +25,15 @@ profile shuddho-sandbox-worker flags=(attach_disconnected,mediate_deleted) {
   userns,
   file,
 
-  # Bubblewrap 0.8 setup: private staging tmpfs, fixed runtime/snapshot binds,
+  # Bubblewrap 0.8/0.12 setup: private staging tmpfs, fixed runtime/snapshot binds,
   # read-only remounts, and its two pivots. No unrestricted mount allowance.
   mount options=(rw, silent, make-rslave) -> /,
   mount fstype=tmpfs options=(rw, nosuid, nodev) tmpfs -> /tmp/,
   mount options=(rw, silent, rbind) /tmp/newroot/ -> /tmp/newroot/,
   pivot_root oldroot=/tmp/oldroot/ /tmp/,
+  # 0.12 uses proc/self/fd for setup mounts on the temporary staging root.
+  # This staging-only bind is detached at the second pivot; not candidate proc.
+  mount options=(rw, silent, rbind) /oldroot/proc/ -> /proc/,
   mount options=(rw, silent, rbind) /oldroot/usr/bin/python3.11 -> /newroot/usr/bin/python3.11,
   mount options=(rw, silent, rbind) /oldroot/{usr/lib,usr/lib64,lib,lib64}/ -> /newroot/{usr/lib,lib,lib64}/,
   mount options=(rw, silent, rbind) /oldroot/tmp/shuddho-sandbox-source-*/main.py -> /newroot/work/main.py,
