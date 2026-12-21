@@ -466,6 +466,22 @@ class ActionService:
             )
             return
 
+        if (
+            claimed["kind"] == "negotiation_commitment_email"
+            and claimed["preview"]["provider"] == "microsoft"
+        ):
+            # Graph sendMail acknowledges submission without a message ID
+            # or proof of processing. Retain the acknowledgement as evidence,
+            # but do not confirm the commitment or retry this mutation.
+            await asyncio.to_thread(
+                self.repo.finish,
+                action_id,
+                "outcome_unknown",
+                receipt=receipt,
+                error_code="outcome_unknown",
+            )
+            return
+
         await asyncio.to_thread(
             self.repo.finish,
             action_id,

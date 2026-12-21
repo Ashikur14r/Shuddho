@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import time
 import uuid
 from datetime import datetime, timezone
@@ -220,11 +221,13 @@ def validate_completion(action: dict, prepared: dict) -> None:
             )
     receipt = action.get("receipt")
     provider = action["preview"]["provider"]
-    expected_status = "accepted_by_gmail" if provider == "google" else "accepted_by_microsoft_graph"
     if (
-        not isinstance(receipt, dict)
+        provider != "google"
+        or not isinstance(receipt, dict)
         or receipt.get("provider") != provider
-        or receipt.get("status") != expected_status
+        or receipt.get("status") != "accepted_by_gmail"
+        or not isinstance(receipt.get("provider_id"), str)
+        or re.fullmatch(r"[a-zA-Z0-9_-]{1,200}", receipt["provider_id"]) is None
         or not isinstance(receipt.get("confirmed_at"), str)
     ):
         raise PersonalTransactionsValidationFailure(
@@ -243,6 +246,11 @@ def main() -> None:
     args = parser.parse_args()
 
     require_guard()
+    if args.provider == "microsoft":
+        raise SystemExit(
+            "Microsoft negotiation qualification is blocked: Graph sendMail does not "
+            "return an authoritative message identity."
+        )
     settings = Settings.from_env()
     if (
         not settings.actions_enabled
@@ -252,8 +260,6 @@ def main() -> None:
         raise SystemExit(
             "Actions, connector trust boundary and personal transactions must all be enabled in controlled staging."
         )
-    if args.provider == "microsoft" and not settings.microsoft_actions_enabled:
-        raise SystemExit("Microsoft actions must be enabled to run the Microsoft PA-09 staging probe.")
 
     expected_operation = f"{args.provider}:negotiation_commitment_email"
     if expected_operation not in settings.transaction_operations:
