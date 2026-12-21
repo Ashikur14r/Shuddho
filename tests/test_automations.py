@@ -30,7 +30,7 @@ from services.coworker.container import Container
 from services.coworker.errors import CoworkerError
 from services.coworker.migrate import upgrade
 from services.coworker.models import AuditEvent, AutomationRevision, ExternalAction, PersonalGoalRevision
-from services.coworker.models import Account, AgentRun, Automation, AutomationOccurrence, AutomationScheduleOutbox, BrowserPushDelivery, BrowserPushSubscription, Document, DocumentVersion, Notification, NotificationOutbox, PersonalGoal, Project, ProjectResource, Workspace, utcnow
+from services.coworker.models import Account, AgentOutbox, AgentRun, Automation, AutomationOccurrence, AutomationScheduleOutbox, BrowserPushDelivery, BrowserPushSubscription, Document, DocumentVersion, Notification, NotificationOutbox, PersonalGoal, Project, ProjectResource, Workspace, utcnow
 from services.coworker.web_push import WebPushSender, WebPushSubscriptionVault, b64url_encode, endpoint_fingerprint
 
 ISSUER = "https://identity.example.test/auth/v1"
@@ -490,6 +490,88 @@ def test_occurrence_dedupes_to_one_bounded_run_and_one_notification(automation_c
 
     read = client.post(f'/api/v1/notifications/{notification_ids[0]}/read', headers=auth)
     assert read.status_code == 200 and read.json()["state"] == "read"
+
+
+@pytest.mark.parametrize("policy", ["skip", "buffer_one"])
+def test_distinct_scheduled_occurrence_respects_inflight_admission(
+    automation_client, automation_container, monkeypatch, policy,
+):
+    client, headers = automation_client
+    auth = headers()
+    _, automation = create_goal_and_automation(client, auth)
+    if policy == "buffer_one":
+        reviewed = client.patch(f'/api/v1/automations/{automation["id"]}', headers=auth, json={
+            "expected_revision": automation["revision"], "overlap_policy": policy,
+        })
+        assert reviewed.status_code == 200, reviewed.text
+        automation = reviewed.json()
+    schedules = automation_container.automations
+    due = utcnow().replace(microsecond=0)
+    original_create = schedules.agent.create
+    overlapping = []
+
+    def create_with_interleaved_occurrence(*args, **kwargs):
+        # Deterministic interleaving of two distinct occurrence transactions:
+        # the first admission has committed its reservation, but has not yet
+        # committed or linked an Agent run. The second can enter that gap.
+        if not overlapping:
+            overlapping.append(None)
+            overlapping[0] = schedules.accept_occurrence(
+                automation["id"], automation["revision"], due + timedelta(seconds=1),
+            )
+            # A buffer may not be promoted while A still owns its accepting slot.
+            if policy == "buffer_one":
+                assert schedules.claim_buffered_occurrences() == []
+        return original_create(*args, **kwargs)
+
+    monkeypatch.setattr(schedules.agent, "create", create_with_interleaved_occurrence)
+    first = schedules.accept_occurrence(automation["id"], automation["revision"], due)
+    assert first["state"] == "accepted"
+    assert overlapping[0]["state"] == ("buffered" if policy == "buffer_one" else "skipped")
+    assert overlapping[0]["reason"] == "overlap"
+    with automation_container.repository.sessions() as db:
+        assert db.scalar(select(func.count()).select_from(AgentRun).where(
+            AgentRun.goal_id == automation["goal_id"],
+        )) == 1
+
+
+@pytest.mark.parametrize("change", ["pause", "revise"])
+def test_scheduled_admission_revalidates_automation_before_agent_run_commit(
+    automation_client, automation_container, monkeypatch, change,
+):
+    client, headers = automation_client
+    auth = headers()
+    _, automation = create_goal_and_automation(client, auth)
+    schedules = automation_container.automations
+    due = utcnow().replace(microsecond=0)
+    original_create = schedules.agent.create
+
+    def create_after_automation_change(*args, **kwargs):
+        # The original scheduled admission transaction already committed its
+        # accepting occurrence, but no Agent run or dispatch outbox exists yet.
+        url = f'/api/v1/automations/{automation["id"]}'
+        if change == "pause":
+            response = client.post(url + "/pause", headers=auth,
+                                   json={"expected_revision": automation["revision"]})
+        else:
+            response = client.patch(url, headers=auth, json={
+                "expected_revision": automation["revision"], "output_language": "es",
+            })
+        assert response.status_code == 200, response.text
+        assert response.json()["revision"] == automation["revision"] + 1
+        return original_create(*args, **kwargs)
+
+    monkeypatch.setattr(schedules.agent, "create", create_after_automation_change)
+    result = schedules.accept_occurrence(automation["id"], automation["revision"], due)
+    assert result["state"] == "skipped" and result["reason"] == "stale_revision"
+    assert result["run_id"] is None
+    with automation_container.repository.sessions() as db:
+        assert db.scalar(select(func.count()).select_from(AgentRun).where(
+            AgentRun.goal_id == automation["goal_id"],
+        )) == 0
+        assert db.scalar(select(func.count()).select_from(Notification).where(
+            Notification.automation_id == automation["id"],
+        )) == 0
 
 
 def test_briefing_occurrence_emits_one_completion_notification_only(
@@ -1550,30 +1632,30 @@ def test_goal_context_excludes_unselected_prior_tasks(
         assert response.status_code == 201, response.text
         automation = response.json()
         create_run = automation_container.agent.create
-        pre_link_bindings = []
+        committed_bindings = []
 
-        def capture_before_occurrence_link(*args, **kwargs):
+        def capture_after_run_commit(*args, **kwargs):
             run, created = create_run(*args, **kwargs)
-            # A dispatched run can execute before accept_occurrence links it.
-            # Inspect that real admission window, without altering persisted rows.
+            # At the first observable durable run/outbox boundary, its original
+            # occurrence must already be linked and context owner-scoped.
             with automation_container.repository.sessions() as db:
                 persisted = db.get(AgentRun, run["id"])
                 linked = db.scalar(select(AutomationOccurrence.id).where(
                     AutomationOccurrence.run_id == run["id"],
                 ))
-                pre_link_bindings.append((persisted.goal_id, persisted.goal_revision, linked))
+                committed_bindings.append((persisted.goal_id, persisted.goal_revision, linked))
             views.append(automation_container.context.for_run(scope["owner"], run["id"]))
             context, source_map = automation_container.context.planner_context(scope["owner"], run["id"])
             views.append(context)
             source_maps.append(source_map)
             return run, created
 
-        monkeypatch.setattr(automation_container.agent, "create", capture_before_occurrence_link)
+        monkeypatch.setattr(automation_container.agent, "create", capture_after_run_commit)
         occurrence = automation_container.automations.accept_occurrence(
             automation["id"], automation["revision"], utcnow().replace(microsecond=0),
         )
         assert occurrence["state"] == "accepted"
-        assert pre_link_bindings == [(goal["id"], goal["revision"], None)]
+        assert committed_bindings == [(goal["id"], goal["revision"], occurrence["occurrence_id"])]
         run_id = occurrence["run_id"]
     else:
         response = client.post(
@@ -2288,7 +2370,7 @@ def test_deadline_occurrence_retries_transient_capacity_after_worker_restart_onc
 
 
 
-def test_deadline_occurrence_reuses_run_after_occurrence_commit_loss(
+def test_deadline_occurrence_rolls_back_run_before_reclaim_after_notice_failure(
     automation_client,
     automation_container,
     monkeypatch,
@@ -2305,7 +2387,7 @@ def test_deadline_occurrence_reuses_run_after_occurrence_commit_loss(
         nonlocal enqueue_calls
         enqueue_calls += 1
         if enqueue_calls == 1:
-            raise RuntimeError("simulated process loss after AgentRun creation")
+            raise RuntimeError("simulated process loss during AgentRun transaction")
         return original_enqueue(*args, **kwargs)
 
     monkeypatch.setattr(notifications, "enqueue_pending", simulate_process_loss)
@@ -2326,8 +2408,9 @@ def test_deadline_occurrence_reuses_run_after_occurrence_commit_loss(
         runs = db.scalars(
             select(AgentRun).where(AgentRun.goal_id == goal["id"])
         ).all()
-        assert len(runs) == 1
-        original_run_id = runs[0].id
+        assert runs == []
+        assert db.scalars(select(AgentOutbox)).all() == []
+        assert db.scalars(select(NotificationOutbox)).all() == []
         assert db.scalars(
             select(Notification).where(
                 Notification.automation_id == automation["id"],
@@ -2363,7 +2446,7 @@ def test_deadline_occurrence_reuses_run_after_occurrence_commit_loss(
         )
         assert recovered["state"] == "accepted"
         assert recovered["occurrence_id"] == occurrence_id
-        assert recovered["run_id"] == original_run_id
+        assert recovered["run_id"] is not None
         assert retry_calls == 1
 
         with restarted.repository.sessions() as db:
@@ -2384,12 +2467,70 @@ def test_deadline_occurrence_reuses_run_after_occurrence_commit_loss(
             assert len(occurrences) == 1
             assert occurrences[0].id == occurrence_id
             assert occurrences[0].state == "accepted"
-            assert occurrences[0].run_id == original_run_id
-            assert len(runs) == 1
+            assert occurrences[0].run_id == recovered["run_id"]
+            assert len(runs) == 1 and runs[0].id == recovered["run_id"]
+            assert db.get(AgentOutbox, runs[0].id) is not None
             assert len(notices) == 1
             assert notices[0].occurrence_id == occurrence_id
+            assert db.get(NotificationOutbox, notices[0].id) is not None
     finally:
         restarted.repository.sessions.kw["bind"].dispose()
+
+
+def test_deadline_ack_loss_after_committed_run_replays_before_pause(
+    automation_client, automation_container, monkeypatch,
+):
+    client, headers = automation_client
+    auth = headers()
+    goal, automation, scan_at = _create_deadline_automation(client, auth, automation_container)
+    repo = automation_container.automations
+    original_create = repo.agent.create
+    committed = []
+
+    def lose_create_ack(*args, **kwargs):
+        run, created = original_create(*args, **kwargs)
+        assert created
+        committed.append(run["id"])
+        raise RuntimeError("simulated lost committed deadline acknowledgement")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(repo.agent, "create", lose_create_ack)
+        with pytest.raises(RuntimeError, match="lost committed deadline acknowledgement"):
+            repo.accept_occurrence(automation["id"], automation["revision"], scan_at)
+
+    paused = client.post(
+        f'/api/v1/automations/{automation["id"]}/pause',
+        headers=auth, json={"expected_revision": automation["revision"]},
+    )
+    assert paused.status_code == 200, paused.text
+    assert paused.json()["state"] == "paused"
+    recovered = repo.accept_occurrence(automation["id"], automation["revision"], scan_at)
+    assert recovered["state"] == "accepted" and recovered["replayed"] is True
+    assert len(committed) == 1 and recovered["run_id"] == committed[0]
+    with automation_container.repository.sessions.begin() as db:
+        occurrence = db.scalars(select(AutomationOccurrence).where(
+            AutomationOccurrence.automation_id == automation["id"],
+        )).one()
+        assert occurrence.id == recovered["occurrence_id"] and occurrence.run_id == committed[0]
+        assert occurrence.automation_revision == automation["revision"]
+        run = db.scalars(select(AgentRun).where(AgentRun.goal_id == goal["id"])).one()
+        assert run.id == committed[0] and db.get(AgentOutbox, run.id) is not None
+        notice = db.scalars(select(Notification).where(
+            Notification.automation_id == automation["id"],
+        )).one()
+        assert notice.kind == "automation_started" and notice.occurrence_id == occurrence.id
+        assert db.get(NotificationOutbox, notice.id) is not None
+        run.state = "completed"
+
+    repo.notify_run_completed(committed[0])
+    repo.notify_run_completed(committed[0])
+    with automation_container.repository.sessions() as db:
+        notices = db.scalars(select(Notification).where(
+            Notification.automation_id == automation["id"],
+        )).all()
+        assert sorted(notice.kind for notice in notices) == ["automation_completed", "automation_started"]
+        assert all(db.get(NotificationOutbox, notice.id) is not None for notice in notices)
+        assert db.scalars(select(ExternalAction)).all() == []
 
 
 def test_deadline_occurrence_permanent_admission_error_stays_terminal(
@@ -3628,3 +3769,304 @@ def test_atomic_weekly_calendar_needs_completed_sync_and_unexpired_subscription(
     before = _weekly_counts(automation_container)
     assert client.post(WEEKLY_BRIEFING_URL, headers=auth, json=request).status_code == 409
     assert _weekly_counts(automation_container) == before
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("lose_admission_response", [False, True])
+def test_briefing_recovers_completion_before_occurrence_link(
+    automation_client, automation_container, monkeypatch, lose_admission_response, legacy,
+):
+    """Completion is retained for atomic admissions and genuine legacy unlinked runs."""
+    client, headers = automation_client
+    auth = headers()
+    _enable_briefings(automation_container)
+    goal, _, _, _ = create_project_document_goal(
+        client, auth, automation_container, key="early-completion-goal",
+    )
+    response = client.post(
+        "/api/v1/automations",
+        headers=auth | {"Idempotency-Key": "early-completion-automation"},
+        json=briefing_automation_payload(goal),
+    )
+    assert response.status_code == 201, response.text
+    automation = response.json()
+    due = utcnow().replace(microsecond=0)
+    repo = automation_container.automations
+    create = repo.agent.create
+    with monkeypatch.context() as patch:
+        def complete_before_link(*args, **kwargs):
+            if legacy:
+                # Reconstruct an old exact-fingerprint run created before
+                # atomic linkage; do not disable the normal guard globally.
+                old_kwargs = dict(kwargs)
+                old_kwargs.pop("automation_occurrence_id")
+                old_kwargs.pop("finalize_automation")
+                historical, created = create(*args, **old_kwargs)
+                assert created
+                run, created = create(*args, **kwargs)
+                assert not created and run["id"] == historical["id"]
+            else:
+                run, created = create(*args, **kwargs)
+                assert created
+            with automation_container.repository.sessions.begin() as db:
+                assert db.scalar(select(AutomationOccurrence.run_id).where(
+                    AutomationOccurrence.automation_id == automation["id"],
+                )) == (None if legacy else run["id"])
+                assert db.get(AgentOutbox, run["id"]) is not None
+                db.get(AgentRun, run["id"]).state = "completed"
+            repo.notify_run_completed(run["id"])
+            if lose_admission_response:
+                raise RuntimeError("simulated lost admission response")
+            return run, created
+
+        patch.setattr(repo.agent, "create", complete_before_link)
+        if lose_admission_response:
+            with pytest.raises(RuntimeError, match="lost admission response"):
+                repo.accept_occurrence(automation["id"], 1, due)
+        else:
+            repo.accept_occurrence(automation["id"], 1, due)
+
+    restarted = Container.create(automation_container.settings)
+    try:
+        recovered = restarted.automations.accept_occurrence(automation["id"], 1, due)
+        assert recovered["state"] == "accepted"
+        with restarted.repository.sessions() as db:
+            occurrences = db.scalars(select(AutomationOccurrence).where(
+                AutomationOccurrence.automation_id == automation["id"],
+            )).all()
+            assert len(occurrences) == 1
+            runs = db.scalars(select(AgentRun).where(AgentRun.goal_id == goal["id"])).all()
+            assert len(runs) == 1 and runs[0].id == recovered["run_id"]
+            notices = db.scalars(select(Notification).where(
+                Notification.occurrence_id == recovered["occurrence_id"],
+            )).all()
+            assert len(notices) == 1
+            assert notices[0].kind == "automation_completed"
+            notice_id = notices[0].id
+            assert db.get(NotificationOutbox, notice_id) is not None
+            assert db.scalar(select(func.count()).select_from(ExternalAction)) == 0
+        restarted.automations.notify_run_completed(recovered["run_id"])
+        with restarted.repository.sessions() as db:
+            assert db.scalar(select(func.count()).select_from(Notification).where(
+                Notification.automation_id == automation["id"],
+            )) == 1
+    finally:
+        restarted.repository.sessions.kw["bind"].dispose()
+
+
+@pytest.mark.parametrize("change", ["pause", "language", "profile"])
+def test_weekly_ack_loss_after_committed_run_replays_admitted_revision(
+    weekly_review, automation_container, monkeypatch, change,
+):
+    """A later reviewed revision must not orphan work admitted before it."""
+    client, auth, body, due = weekly_review
+    response = client.post(WEEKLY_BRIEFING_URL, headers=auth, json=body)
+    assert response.status_code == 201, response.text
+    automation = response.json()
+    repo = automation_container.automations
+    original_create = repo.agent.create
+    committed = []
+
+    def lose_create_ack(*args, **kwargs):
+        run, created = original_create(*args, **kwargs)
+        assert created
+        committed.append(run["id"])
+        raise RuntimeError("simulated lost committed run acknowledgement")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(repo.agent, "create", lose_create_ack)
+        with pytest.raises(RuntimeError, match="lost committed run acknowledgement"):
+            repo.accept_occurrence(automation["id"], automation["revision"], due)
+
+    url = response.headers["Location"]
+    revision = {"expected_revision": automation["revision"]}
+    if change == "pause":
+        edited = client.post(url + "/pause", headers=auth, json=revision)
+    else:
+        field = {"output_language": "ar"} if change == "language" else {"run_profile": "reminder"}
+        edited = client.patch(url, headers=auth, json=revision | field)
+    assert edited.status_code == 200, edited.text
+    assert edited.json()["revision"] == automation["revision"] + 1
+    assert len(committed) == 1
+
+    restarted = Container.create(automation_container.settings)
+    try:
+        recovered = restarted.automations.accept_occurrence(
+            automation["id"], automation["revision"], due,
+        )
+        assert recovered["state"] == "accepted"
+        assert recovered["replayed"] is True
+        assert recovered["run_id"] == committed[0]
+        with restarted.repository.sessions.begin() as db:
+            occurrence = db.scalars(select(AutomationOccurrence).where(
+                AutomationOccurrence.automation_id == automation["id"],
+            )).one()
+            assert occurrence.id == recovered["occurrence_id"]
+            assert occurrence.run_id == committed[0]
+            assert occurrence.automation_revision == automation["revision"]
+            run = db.scalars(select(AgentRun).where(
+                AgentRun.goal_id == automation["goal_id"],
+            )).one()
+            assert run.id == committed[0] and run.output_language == body["output_language"]
+            assert db.get(AgentOutbox, run.id) is not None
+            assert db.scalars(select(Notification).where(
+                Notification.automation_id == automation["id"],
+            )).all() == []
+            run.state = "completed"
+
+        restarted.automations.notify_run_completed(committed[0])
+        restarted.automations.notify_run_completed(committed[0])
+        with restarted.repository.sessions() as db:
+            notice = db.scalars(select(Notification).where(
+                Notification.automation_id == automation["id"],
+            )).one()
+            assert notice.kind == "automation_completed"
+            assert notice.occurrence_id == recovered["occurrence_id"]
+            assert db.get(NotificationOutbox, notice.id) is not None
+            assert db.scalar(select(func.count()).select_from(ExternalAction)) == 0
+    finally:
+        restarted.repository.sessions.kw["bind"].dispose()
+
+
+@pytest.mark.parametrize("change", ["expired", "deferred"])
+def test_notification_time_boundary_rechecked_at_delivery(
+    automation_client, automation_container, change,
+):
+    client, headers = automation_client
+    auth = headers()
+    _, automation = create_goal_and_automation(client, auth)
+    result = automation_container.automations.accept_occurrence(
+        automation["id"], 1, utcnow().replace(microsecond=0),
+    )
+    assert result["state"] == "accepted"
+    claimed = automation_container.notifications.claim_notifications()
+    assert len(claimed) == 1
+    notice_id = claimed[0]
+    with automation_container.repository.sessions.begin() as db:
+        row = db.get(Notification, notice_id)
+        if change == "expired":
+            row.expires_at = utcnow() - timedelta(seconds=1)
+        else:
+            row.visible_at = utcnow() + timedelta(hours=1)
+    automation_container.notifications.deliver_notification(notice_id)
+    with automation_container.repository.sessions() as db:
+        row = db.get(Notification, notice_id)
+        outbox = db.get(NotificationOutbox, notice_id)
+        assert row.state == ("suppressed" if change == "expired" else "pending")
+        assert outbox.delivered is (change == "expired")
+        assert outbox.lease_until is None
+        assert db.scalar(select(func.count()).select_from(BrowserPushDelivery)) == 0
+    assert client.get("/api/v1/notifications", headers=auth).json()["notifications"] == []
+
+
+@pytest.mark.parametrize("when", ["before_claim", "after_claim"])
+def test_browser_push_rechecks_kind_opt_out(automation_client, automation_container, when):
+    client, headers = automation_client
+    auth = headers()
+    repo = automation_container.notifications
+    settings = replace(
+        repo.settings,
+        browser_push_enabled=True,
+        web_push_vapid_private_key=b64url_encode((1).to_bytes(32, "big")),
+        web_push_vapid_subject="mailto:ops@example.test",
+        web_push_encryption_key=b64url_encode(b"6" * 32),
+    )
+    sent = []
+
+    class Response:
+        status_code = 201
+
+    def requester(*args, **kwargs):
+        sent.append((args, kwargs))
+        return Response()
+
+    repo.settings = settings
+    repo.web_push_sender = WebPushSender(settings, requester=requester)
+    repo.web_push_vault = WebPushSubscriptionVault(settings)
+    public_key = ec.generate_private_key(ec.SECP256R1()).public_key().public_bytes(
+        serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint,
+    )
+    assert client.put("/api/v1/browser-push/subscriptions", headers=auth, json={
+        "endpoint": "https://fcm.googleapis.com/fcm/send/kind-opt-out-device",
+        "p256dh": b64url_encode(public_key),
+        "auth": b64url_encode(b"a" * 16),
+        "expiration_time": None,
+    }).status_code == 200
+    preferences = {
+        "in_app_enabled": True, "automation_updates_enabled": True, "browser_push_enabled": True,
+    }
+    assert client.put("/api/v1/notification-preferences", headers=auth, json=preferences).status_code == 200
+    _, automation = create_goal_and_automation(client, auth)
+    accepted = automation_container.automations.accept_occurrence(
+        automation["id"], 1, utcnow().replace(microsecond=0),
+    )
+    assert accepted["state"] == "accepted"
+    claimed = repo.claim_notifications()
+    assert len(claimed) == 1
+    repo.deliver_notification(claimed[0])
+    if when == "after_claim":
+        claimed_push = repo.claim_browser_push_deliveries()
+        assert len(claimed_push) == 1
+    assert client.put("/api/v1/notification-preferences", headers=auth, json={
+        **preferences, "automation_updates_enabled": False,
+    }).status_code == 200
+    if when == "before_claim":
+        assert repo.claim_browser_push_deliveries() == []
+    else:
+        repo.deliver_browser_push(claimed_push[0])
+    with automation_container.repository.sessions() as db:
+        push = db.scalar(select(BrowserPushDelivery))
+        assert push.state == "suppressed"
+        assert push.lease_until is None
+    assert sent == []
+
+
+@pytest.mark.parametrize("revise_before_completion", [False, True])
+def test_briefing_completion_replay_uses_admitted_profile(
+    automation_client, automation_container, revise_before_completion,
+):
+    """An approved future profile update must not rename an existing completion."""
+    client, headers = automation_client
+    auth = headers()
+    _enable_briefings(automation_container)
+    goal, _, _, _ = create_project_document_goal(
+        client, auth, automation_container, key="completion-profile-change-goal",
+    )
+    response = client.post(
+        "/api/v1/automations",
+        headers=auth | {"Idempotency-Key": "completion-profile-change"},
+        json=briefing_automation_payload(goal),
+    )
+    assert response.status_code == 201, response.text
+    automation = response.json()
+    repository = automation_container.automations
+    accepted = repository.accept_occurrence(
+        automation["id"], automation["revision"], utcnow().replace(microsecond=0),
+    )
+    assert accepted["state"] == "accepted"
+
+    def complete():
+        with automation_container.repository.sessions.begin() as db:
+            db.get(AgentRun, accepted["run_id"]).state = "completed"
+        repository.notify_run_completed(accepted["run_id"])
+
+    if not revise_before_completion:
+        complete()
+    changed = client.patch(
+        f'/api/v1/automations/{automation["id"]}', headers=auth,
+        json={"expected_revision": automation["revision"], "run_profile": "proactive",
+              "tool_allowlist": ["daily_plan.create"]},
+    )
+    assert changed.status_code == 200, changed.text
+    assert changed.json()["run_profile"] == "proactive"
+    if revise_before_completion:
+        complete()
+    repository.notify_run_completed(accepted["run_id"])
+    with automation_container.repository.sessions() as db:
+        notices = db.scalars(select(Notification).where(
+            Notification.automation_id == automation["id"],
+        )).all()
+        assert len(notices) == 1
+        assert notices[0].occurrence_id == accepted["occurrence_id"]
+        assert notices[0].kind == "automation_completed"
+        assert notices[0].title == "Briefing ready"

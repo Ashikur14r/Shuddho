@@ -410,6 +410,7 @@ class NotificationRepository:
                     notification.state not in {"delivered", "read"}
                     or aware(notification.expires_at) <= now
                     or not self._browser_push_allowed(account.preferences)
+                    or not self._notification_allowed(account.preferences, notification.kind)
                     or not source_ok
                     or not subscription_ok
                 ):
@@ -446,6 +447,7 @@ class NotificationRepository:
                 notification.state not in {"delivered", "read"}
                 or aware(notification.expires_at) <= now
                 or not self._browser_push_allowed(account.preferences)
+                or not self._notification_allowed(account.preferences, notification.kind)
                 or not self._source_allowed(db, notification, account)
                 or not subscription.active
                 or (subscription.expires_at is not None and aware(subscription.expires_at) <= now)
@@ -620,7 +622,20 @@ class NotificationRepository:
             notification,outbox,account=result
             if outbox.delivered:
                 return
-            notification.state = "delivered" if self._notification_allowed(account.preferences,notification.kind) and self._source_allowed(db,notification,account) else "suppressed"
+            now = utcnow()
+            if (
+                aware(notification.expires_at) <= now
+                or not self._notification_allowed(account.preferences, notification.kind)
+                or not self._source_allowed(db, notification, account)
+            ):
+                notification.state = "suppressed"
+            elif aware(notification.visible_at) > now:
+                # A reconciliation may defer a notice after it was claimed.
+                # Release the lease so it can be delivered at the new due time.
+                outbox.lease_until = None
+                return
+            else:
+                notification.state = "delivered"
             if notification.state == "delivered":
                 self._enqueue_browser_push_deliveries(db, notification, account)
             outbox.delivered=True; outbox.lease_until=None
