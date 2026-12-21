@@ -154,6 +154,13 @@ def expected_payload(counterparty_email: str, marker: str) -> dict:
 
 
 def validate_prepared(prepared: dict, connection: dict, payload: dict) -> None:
+    action_id = prepared.get("id")
+    try:
+        valid_action_id = isinstance(action_id, str) and str(uuid.UUID(action_id)) == action_id
+    except ValueError:
+        valid_action_id = False
+    if not valid_action_id:
+        raise PersonalTransactionsValidationFailure("Prepared transaction has no valid action ID.")
     preview = prepared.get("preview")
     if (
         prepared.get("state") != "awaiting_approval"
@@ -207,6 +214,10 @@ def wait_terminal(client: httpx.Client, token: str, action_id: str, timeout_seco
 
 
 def validate_completion(action: dict, prepared: dict) -> None:
+    if action.get("id") != prepared["id"]:
+        raise PersonalTransactionsValidationFailure(
+            "Completed transaction is not the prepared action."
+        )
     if action.get("preview_hash") != prepared.get("preview_hash") or action.get("preview") != prepared.get("preview"):
         raise PersonalTransactionsValidationFailure("Approved transaction preview mutated before completion.")
     if action.get("state") != "succeeded":
@@ -228,6 +239,7 @@ def validate_completion(action: dict, prepared: dict) -> None:
         or receipt.get("status") != "accepted_by_gmail"
         or not isinstance(receipt.get("provider_id"), str)
         or re.fullmatch(r"[a-zA-Z0-9_-]{1,200}", receipt["provider_id"]) is None
+        or receipt.get("message_id") != f'<{prepared["id"]}@shuddho.invalid>'
         or not isinstance(receipt.get("confirmed_at"), str)
     ):
         raise PersonalTransactionsValidationFailure(
@@ -313,8 +325,14 @@ def main() -> None:
                 client.get(f"/api/v1/actions/{prepared['id']}", headers=auth(token)),
                 "read unapproved PA-09 transaction",
             )
-            if unchanged.get("state") != "awaiting_approval":
-                raise PersonalTransactionsValidationFailure("PA-09 transaction auto-approved or executed.")
+            if (
+                unchanged.get("id") != prepared["id"]
+                or unchanged.get("preview_hash") != prepared["preview_hash"]
+            ):
+                raise PersonalTransactionsValidationFailure(
+                    "Unapproved readback does not match the prepared action."
+                )
+            validate_prepared(unchanged, connection, payload)
 
             rejected = client.post(
                 f"/api/v1/actions/{prepared['id']}/approve",

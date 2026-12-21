@@ -121,6 +121,7 @@ def test_completed_transaction_requires_single_execution_and_provider_acceptance
             "provider": "google",
             "provider_id": "mail-1",
             "thread_id": "thread-1",
+            "message_id": f'<{prepared["id"]}@shuddho.invalid>',
             "status": "accepted_by_gmail",
             "confirmed_at": "2026-09-28T11:00:00+00:00",
         },
@@ -160,3 +161,38 @@ def test_microsoft_probe_stops_before_reading_credentials(monkeypatch, tmp_path)
     with pytest.raises(SystemExit, match="authoritative message identity"):
         live.main()
     assert not (tmp_path / "receipt.json").exists()
+
+
+@pytest.mark.parametrize("field", ["action_id", "message_id"])
+def test_completed_probe_requires_the_prepared_action_and_message_identity(field):
+    _, _, prepared = prepared_action()
+    completed = {
+        **prepared,
+        "state": "succeeded",
+        "audit": [
+            {"action": f"action.{event}"}
+            for event in ("prepared", "approved", "execution_started", "succeeded")
+        ],
+        "receipt": {
+            "provider": "google",
+            "provider_id": "mail-1",
+            "thread_id": "thread-1",
+            "message_id": f'<{prepared["id"]}@shuddho.invalid>',
+            "status": "accepted_by_gmail",
+            "confirmed_at": "2026-09-28T11:00:00+00:00",
+        },
+    }
+    live.validate_completion(completed, prepared)
+    if field == "action_id":
+        completed["id"] = "22222222-2222-2222-2222-222222222222"
+    else:
+        completed["receipt"]["message_id"] = "<other-action@shuddho.invalid>"
+    with pytest.raises(live.PersonalTransactionsValidationFailure):
+        live.validate_completion(completed, prepared)
+
+
+def test_prepared_probe_requires_an_action_identity():
+    connection, payload, prepared = prepared_action()
+    del prepared["id"]
+    with pytest.raises(live.PersonalTransactionsValidationFailure):
+        live.validate_prepared(prepared, connection, payload)
