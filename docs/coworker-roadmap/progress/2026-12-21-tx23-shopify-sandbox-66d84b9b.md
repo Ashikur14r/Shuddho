@@ -1,0 +1,21 @@
+# TX-23: Shopify sandbox-only checkout adapter
+
+- Objective: exercise an existing reviewed Shopify cart on a dedicated development store without creating a cart, charging a payment, or registering a transaction operation.
+- Base: main `66d84b9bcbd447c3dbbfda09b77c4f89124de907`; branch `work/rukh-04-shopify-sandbox`.
+- Existing interfaces: canonical TX-10 cart and TX-13 preview, the TX-29 hosted adapter methods, TX-27 handoff/origin and completion validation. Uses the exact canonical cart digested into the preview. No runtime, API routing, storage, schema or release flag change.
+- Supported fixture: one existing cart containing one digital USD variant (quantity may exceed one), no shipping, tax, fees, discounts or subscriptions, on the exact reviewed development-store origin. Shopify hosts the user-present checkout. Shopify order evidence must be an unedited confirmed test order, one exact successful test sale, matching cart token and reviewed offer. No result on absent, pending, duplicate or inexact order evidence.
+- Idempotency: calls read the same already-existing cart using the bound key. No Shopify idempotent write is assumed. The query result must still match the reviewed cart; changed checkout links are refused within the session. A new process must be fed the same approved binding. The adapter never creates a cart, order or payment, and does not retry. Final acceptance must still pass the existing TX-27 completion boundary; it does not infer a purchase from navigation.
+- Privacy: the access ID (including its Shopify key) and scoped tokens are server-side inputs. The public binding and handoff identifier use a derived opaque reference. Checkout URL is handed to the caller only; never place it in evidence logs. A dedicated, redacted client and test-only credentials are prerequisites before controlled I/O. No customer, address, or card fields are queried.
+- Shop must attest that it is a development store via the Admin API before cart or order queries. Explicit query permission is off by default. No provider operations were run for this PR; test fixtures use an in-process HTTP transport.
+- Contract references: [Shopify Cart API](https://shopify.dev/docs/api/storefront/2026-10/queries/cart), [cart access ID and hosted checkout](https://shopify.dev/docs/storefronts/headless/building-with-the-storefront-api/cart/manage), [Shop plan and domain](https://shopify.dev/docs/api/admin-graphql/2026-10/objects/Shop), [cart token order filter](https://shopify.dev/docs/api/admin-graphql/2026-10/queries/orders), [Order fields](https://shopify.dev/docs/api/admin-graphql/2026-10/objects/Order), [order payment transaction](https://shopify.dev/docs/api/admin-graphql/2026-10/objects/OrderTransaction) and [scopes](https://shopify.dev/docs/api/usage/access-scopes).
+- Test evidence: 189 focused local tests passed with frozen dependencies, zero skips. The new module's tests failed to collect before the adapter existed. Exact-head CI and any later operated evidence belong on the PR.
+
+| Level | Status | Exact evidence or dependency |
+| --- | --- | --- |
+| Implemented | Isolated source | Shopify development-store cart handoff and exact test receipt lookup |
+| Repository-verified | Track on PR | Exact-head CI; local fixtures do not validate Shopify's running schema |
+| Staging-verified | Not run | Approved Shopify development shop, synthetic cart, read-scoped brokered tokens, same-origin test checkout and a separately authorized user-present test |
+| Production-qualified | No | TX-14, TX-15, TX-16, TX-23 and downstream release checks still apply |
+| Activated | No | No registry entry, allowlist or capability change; shopping stays disabled |
+
+Residual considerations for an operated test: verify the store actually returns the same cart token in Admin Orders after a Storefront checkout, and that the approved origin/link and test SALE shape work for the selected development shop. If the provider supplies different tokens, different links, extra payment steps, or incomplete readback, leave the operation disabled rather than relaxing the checks. Hosted price changes are possible; receipt evidence must match the review and must never trigger a retry. No merchant or payment credentials were created or included.
