@@ -86,6 +86,22 @@ class EvolutionPublication:
         if not self.enabled:
             raise _failure("evolution_publisher_disabled", "Draft publication is disabled.", 503)
 
+    @staticmethod
+    def _require_single_draft(row: EvolutionExperiment, candidate_id: str) -> None:
+        # A CI/review correction may use the remaining evaluation budget, but
+        # changing candidate identity must not mint a second publication. The
+        # existing provider lookup is branch-scoped and cannot see an earlier
+        # candidate's draft. Keep it as review-only until a separately approved
+        # host can reconcile the existing PR; do not silently grant push rights.
+        for candidate in row.candidates:
+            if candidate["id"] == candidate_id:
+                continue
+            prior = candidate.get("publication")
+            if ((prior and prior.get("status") != "draft_absent")
+                    or any(entry["state"] == "pr_opened" for entry in candidate.get("history", []))):
+                raise _failure("evolution_publication_conflict",
+                               "Experiment already has a draft publication or unresolved claim.")
+
     def _mutate(self, owner: str, experiment_id: str, candidate_id: str,
                 operation: Callable[[EvolutionExperiment, dict], PublicationClaim]) -> PublicationClaim:
         self._enabled()
@@ -113,6 +129,7 @@ class EvolutionPublication:
         moment = _now(now)
 
         def operation(row, state):
+            self._require_single_draft(row, candidate_id)
             candidate = next(item for item in row.candidates if item["id"] == candidate_id)
             references = {entry["state"]: entry["evidence_sha256"] for entry in candidate["history"]}
             if (candidate["patch_sha256"] != binding.patch_sha256
@@ -155,6 +172,7 @@ class EvolutionPublication:
         """Make a lost acknowledgement durable before the single remote request."""
 
         def operation(row, state):
+            self._require_single_draft(row, candidate_id)
             if (row.state != "pr_ready" or state.get("status") != "claimed"
                     or state.get("claim_id") != claim_id or state.get("binding_sha256") != binding.digest()
                     or datetime.fromisoformat(state["lease_until"]) <= _now(now)):
