@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -157,6 +158,32 @@ def write_private_evidence(path: Path, evidence: dict) -> None:
         raise ScheduledProfileProbeFailure(
             f"Could not commit private operator evidence: {type(error).__name__}."
         ) from None
+
+
+def require_publishable_evidence_path(path: Path) -> None:
+    """Exercise private publication before a pause, without claiming its receipt."""
+    require_fresh_evidence_path(path)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        # Restrict the probe to a fresh private directory on the same filesystem.
+        # Reuse the receipt writer (exclusive link plus file/directory sync),
+        # including its failure sanitization and cleanup of partial writes.
+        with tempfile.TemporaryDirectory(prefix=".pa10-preflight-", dir=path.parent) as directory:
+            write_private_evidence(Path(directory) / "probe.json", {"preflight": True})
+        if os.name == "posix":
+            # The actual receipt writer must sync the output parent too.
+            descriptor = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+    except OSError as error:
+        raise ScheduledProfileProbeFailure(
+            f"Could not preflight private operator evidence destination: {type(error).__name__}."
+        ) from None
+    # A competing writer may have claimed the receipt while probing. The
+    # final write still refuses replacement: filesystem and POST are not atomic.
+    require_fresh_evidence_path(path)
 
 
 def auth(token: str) -> dict[str, str]:
@@ -340,6 +367,86 @@ def require_daily_run_scope(document_ids: object, scope: dict) -> None:
         raise ScheduledProfileProbeFailure(
             "Daily briefing Agent run did not use exactly the owner-approved documents."
         )
+
+
+DAILY_ARTIFACT_NAMES = frozenset({
+    "daily-plan.docx", "daily-plan.pdf", "daily-plan.txt", "source-manifest.json",
+})
+
+
+def read_daily_artifact_receipt(client: httpx.Client, token: str, run: dict,
+                                output_language: str) -> dict:
+    """Read only the completed run's receipt-bound, owner-private outputs.
+
+    Preserve hashes and identities, not document bytes or provider URLs. The
+    rendered manifest verifies source provenance; semantic content still
+    requires an independent human review of the edited source and briefing.
+    """
+    results = run.get("tool_results")
+    if (not isinstance(results, list) or len(results) != 1
+            or not isinstance(results[0], dict)):
+        raise ScheduledProfileProbeFailure("Daily briefing requires one completed task receipt.")
+    result = results[0]
+    task_id = result.get("resource_id")
+    summary = result.get("summary")
+    if (result.get("tool") != "daily_plan.create" or result.get("status") != "completed"
+            or result.get("resource_type") != "task"
+            or not isinstance(task_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", task_id)
+            or not isinstance(summary, dict) or summary.get("task_state") != "completed"
+            or type(summary.get("artifact_count")) is not int
+            or summary["artifact_count"] != len(DAILY_ARTIFACT_NAMES)):
+        raise ScheduledProfileProbeFailure("Daily briefing completed task receipt is invalid.")
+    task = json_object(client.get(f"/api/v1/tasks/{task_id}", headers=auth(token)),
+                       "daily briefing task")
+    if (task.get("id") != task_id or task.get("state") != "completed"
+            or task.get("skill_id") != "daily_plan"
+            or run.get("output_language") != output_language
+            or task.get("output_language") != output_language):
+        raise ScheduledProfileProbeFailure("Daily briefing task identity, state or language changed.")
+    rows = task.get("artifacts")
+    if not isinstance(rows, list) or len(rows) != len(DAILY_ARTIFACT_NAMES):
+        raise ScheduledProfileProbeFailure("Daily briefing requires exactly one artifact per output.")
+    pins: dict[str, dict] = {}
+    ids: set[str] = set()
+    for item in rows:
+        if not isinstance(item, dict):
+            raise ScheduledProfileProbeFailure("Daily briefing artifact metadata is invalid.")
+        name, artifact_id, digest, size = (item.get(key) for key in ("filename", "id", "sha256", "byte_size"))
+        if (not isinstance(name, str) or name not in DAILY_ARTIFACT_NAMES or name in pins
+                or not isinstance(artifact_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", artifact_id)
+                or artifact_id in ids or not isinstance(digest, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                or type(size) is not int or not 0 < size <= 16 * 1024 * 1024):
+            raise ScheduledProfileProbeFailure("Daily briefing artifact identity or metadata is invalid.")
+        # The canonical API content route enforces owner scope and server-side
+        # hash validation. Never follow a bearer download URL outside the API.
+        response = client.get(f"/api/v1/artifacts/{artifact_id}/content", headers=auth(token))
+        body = response.content
+        if (response.status_code != 200 or len(body) != size
+                or hashlib.sha256(body).hexdigest() != digest):
+            raise ScheduledProfileProbeFailure("Daily briefing artifact bytes changed or were inaccessible.")
+        if name == "source-manifest.json":
+            try:
+                manifest = json.loads(body)
+            except (ValueError, UnicodeError):
+                raise ScheduledProfileProbeFailure("Daily briefing artifact source manifest is invalid.") from None
+            if (not isinstance(manifest, dict) or manifest.get("skill_id") != "daily_plan"
+                    or manifest.get("output_language") != output_language
+                    or manifest.get("delivery_status") != "draft_ready"
+                    or not isinstance(manifest.get("sources"), list)):
+                raise ScheduledProfileProbeFailure("Daily briefing artifact source manifest is invalid.")
+            sources = manifest["sources"]
+            docs = [source for source in sources if isinstance(source, dict) and "document_id" in source]
+            expected = dict(zip(run["document_ids"], run["input_version_ids"]))
+            if (any(not isinstance(source, dict) for source in sources)
+                    or len(docs) != len(expected)
+                    or any(not isinstance(source.get("document_id"), str)
+                           or not isinstance(source.get("id"), str) for source in docs)
+                    or {source["document_id"]: source["id"] for source in docs} != expected):
+                raise ScheduledProfileProbeFailure("Daily briefing artifact source pins do not match the run.")
+        pins[name] = {"id": artifact_id, "sha256": digest, "byte_size": size}
+        ids.add(artifact_id)
+    return {"task_id": task_id, "artifacts": pins}
 
 
 DAILY_PREPARED_PROFILE_FIELDS = (
@@ -771,6 +878,17 @@ def verify(args: argparse.Namespace) -> dict:
                                 "Original Day 7 document pins were not preserved at Day 8 verification."
                             )
                         pin_evidence["prior_run_input_version_ids"] = old_versions
+                        old_artifact_receipt = read_daily_artifact_receipt(
+                            client, token, prior_run, state["output_language"],
+                        )
+                        if old_artifact_receipt != prior.get("artifact_readback"):
+                            raise ScheduledProfileProbeFailure(
+                                "Original Day 7 artifact identity/bytes changed or have no original readback."
+                            )
+                        pin_evidence["prior_run_artifact_readback"] = old_artifact_receipt
+                    pin_evidence["artifact_readback"] = read_daily_artifact_receipt(
+                        client, token, run, state["output_language"],
+                    )
 
                 evidence = {
                     "schema_version": evidence_schema_version,
@@ -822,6 +940,84 @@ def verify(args: argparse.Namespace) -> dict:
         "Scheduled-profile evidence did not become available before timeout."
     )
 
+
+
+def require_live_daily_receipts(
+    client: httpx.Client, token: str, current: dict, first: dict, second: dict,
+) -> None:
+    """Rebind offline receipts to owner-scoped persisted effects before pause.
+
+    Matching receipt IDs as independent sets after the mutation cannot prove
+    which run and notice belonged to each occurrence, or that source pins are
+    genuine. Temporal timer provenance still needs independent server logs.
+    """
+    history = current["history"]
+    notices = current["notifications"]
+    automation_id = first["automation_id"]
+    if (
+        len(history) != 2
+        or any(not isinstance(item, dict) for item in history)
+        or any(not isinstance(item, dict) for item in notices)
+    ):
+        raise ScheduledProfileProbeFailure(
+            "Pre-pause live receipt readback must contain exactly two daily occurrences."
+        )
+    own_notices = [item for item in notices if item.get("automation_id") == automation_id]
+    if len(own_notices) != 2:
+        raise ScheduledProfileProbeFailure(
+            "Pre-pause live receipt readback must contain exactly two completion notices."
+        )
+    for receipt in (first, second):
+        occurrences = [item for item in history if item.get("occurrence_id") == receipt["occurrence_id"]]
+        completion = [item for item in own_notices if item.get("id") == receipt["completion_notification_id"]]
+        if (
+            len(occurrences) != 1
+            or occurrences[0].get("run_id") != receipt["run_id"]
+            or occurrences[0].get("due_at") != receipt["due_at"]
+            or type(occurrences[0].get("automation_revision")) is not int
+            or occurrences[0]["automation_revision"] != receipt["occurrence_automation_revision"]
+            or occurrences[0].get("trigger_type") != "schedule"
+            or occurrences[0].get("occurrence_state") != "accepted"
+            or occurrences[0].get("run_state") != "completed"
+            or len(completion) != 1
+            or completion[0].get("occurrence_id") != receipt["occurrence_id"]
+            or completion[0].get("kind") != "automation_completed"
+        ):
+            raise ScheduledProfileProbeFailure(
+                "Pre-pause live receipt readback does not match the recorded occurrence, run and completion notice."
+            )
+        from scripts.staging_day7_two_day_gate import GateFailure, timestamp
+
+        try:
+            updated_at = timestamp(occurrences[0].get("run_updated_at"), "live run_updated_at")
+            if (updated_at > timestamp(receipt.get("verified_at"), "verified_at")
+                    or updated_at < timestamp(receipt.get("due_at"), "due_at")
+                    or ("run_updated_at" in receipt and
+                        updated_at != timestamp(receipt["run_updated_at"], "receipt run_updated_at"))):
+                raise GateFailure("Run completion did not precede the claimed verification.")
+        except GateFailure as error:
+            raise ScheduledProfileProbeFailure(
+                f"Pre-pause live receipt timing readback rejected: {error}"
+            ) from None
+        run = json_object(
+            client.get(f'/api/v1/agent-runs/{receipt["run_id"]}', headers=auth(token)),
+            "pre-pause daily run readback",
+        )
+        if (
+            run.get("id") != receipt["run_id"]
+            or run.get("state") != "completed"
+            or run.get("document_ids") != receipt["document_ids"]
+            or run.get("input_version_ids") != receipt["input_version_ids"]
+        ):
+            raise ScheduledProfileProbeFailure(
+                "Pre-pause daily run readback does not match immutable source pins."
+            )
+        if ("artifact_readback" in receipt and
+                read_daily_artifact_receipt(client, token, run, receipt["output_language"])
+                != receipt["artifact_readback"]):
+            raise ScheduledProfileProbeFailure(
+                "Pre-pause daily artifact readback does not match immutable output identity/bytes."
+            )
 
 
 def pause_two_day(args: argparse.Namespace) -> dict:
@@ -900,6 +1096,15 @@ def pause_two_day(args: argparse.Namespace) -> dict:
             raise ScheduledProfileProbeFailure(
                 f"Two-day evidence rejected before pause: {error}"
             ) from None
+        require_live_daily_receipts(client, token, current, first, second)
+        evidence["paused_at"] = utcnow_iso()
+        try:
+            verify_two_day(first, second, evidence, require_paused_opportunity=False)
+        except GateFailure as error:
+            raise ScheduledProfileProbeFailure(f"Two-day evidence rejected before pause: {error}") from None
+        # Verify the destination supports private, exclusive publication,
+        # including a final collision check immediately before the POST.
+        require_publishable_evidence_path(args.output)
         paused = json_object(
             client.post(
                 f'/api/v1/automations/{state["automation_id"]}/pause',
