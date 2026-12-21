@@ -578,6 +578,8 @@ def test_scheduled_profile_rejects_reused_destination_before_network(monkeypatch
     ("boolean_occurrence_revision", "occurrence revision"),
     ("float_occurrence_revision", "occurrence revision"),
     ("second_day", None),
+    ("prior_artifact_replaced", "Original Day 7 artifact"),
+    ("prior_artifact_unpinned", "Original Day 7 artifact"),
     ("legacy_prior_schema", "Prior daily briefing evidence"),
     ("prior_different_schedule", "Prior daily briefing evidence"),
     ("prior_different_revision", "Prior daily briefing evidence"),
@@ -664,6 +666,8 @@ def test_daily_verify_binds_schedule_history_and_counts_scoped_notices(
     prior_path = source_edit_path = None
     prior_changes = {
         "second_day": {},
+        "prior_artifact_replaced": {},
+        "prior_artifact_unpinned": {},
         "legacy_prior_schema": {"schema_version": 3},
         "prior_different_schedule": {"temporal_schedule_id": "shuddho-automation-other"},
         "prior_different_revision": {"occurrence_automation_revision": 2},
@@ -680,12 +684,26 @@ def test_daily_verify_binds_schedule_history_and_counts_scoped_notices(
             "run_id": "prior-run", "input_version_ids": ["v1"],
             **prior_changes[case],
         }
+        if case != "prior_artifact_unpinned":
+            _, prior_task, _ = _daily_artifact_fixture("prior-run", "v1")
+            prior["artifact_readback"] = {"task_id": prior_task["id"], "artifacts": {
+                item["filename"]: {key: item[key] for key in ("id", "sha256", "byte_size")}
+                for item in prior_task["artifacts"]
+            }}
+            if case == "prior_artifact_replaced":
+                prior["artifact_readback"]["artifacts"]["daily-plan.txt"]["sha256"] = "0" * 64
         prior_path = tmp_path / "day7.json"
         prior_path.write_text(json.dumps(prior), encoding="utf-8")
         source_edit_path = tmp_path / "source-edit.json"
         source_edit_path.write_text(json.dumps({
             "document_id": "doc-1", "previous_version_id": "v1", "new_version_id": "v2",
         }), encoding="utf-8")
+
+    import httpx
+
+    current_run, _, current_responses = _daily_artifact_fixture("run-1", "v2" if prior_path else "v1")
+    prior_run, _, prior_responses = _daily_artifact_fixture("prior-run", "v1")
+    artifact_responses = current_responses | prior_responses
 
     class Client:
         def __enter__(self):
@@ -696,16 +714,12 @@ def test_daily_verify_binds_schedule_history_and_counts_scoped_notices(
 
         def get(self, path, **_kwargs):
             if path == "/api/v1/agent-runs/prior-run":
-                assert case == "second_day"
-                return _ScopeResponse({
-                    "id": "prior-run", "state": "completed",
-                    "document_ids": ["doc-1"], "input_version_ids": ["v1"],
-                })
-            assert path == "/api/v1/agent-runs/run-1"
-            return _ScopeResponse({
-                "id": "run-1", "state": "completed",
-                "document_ids": ["doc-1"], "input_version_ids": ["v2" if prior_path else "v1"],
-            })
+                assert case in {"second_day", "prior_artifact_replaced", "prior_artifact_unpinned"}
+                return _ScopeResponse(prior_run)
+            if path == "/api/v1/agent-runs/run-1":
+                return _ScopeResponse(current_run)
+            item = artifact_responses[path]
+            return httpx.Response(200, content=item) if isinstance(item, bytes) else _ScopeResponse(item)
 
     monkeypatch.setenv("SHUDDHO_STAGING_ALLOW_SCHEDULED_PROFILES", "true")
     monkeypatch.setenv("SHUDDHO_STAGING_SYNTHETIC_ACCOUNT", "true")
@@ -731,7 +745,10 @@ def test_daily_verify_binds_schedule_history_and_counts_scoped_notices(
         assert report["new_notification_count"] == 1
         assert report["temporal_schedule_id"] == "shuddho-automation-automation-1"
         assert report["occurrence_automation_revision"] == 1
+        assert report["artifact_readback"]["task_id"] == "task-run-1"
+        assert set(report["artifact_readback"]["artifacts"]) == probe.DAILY_ARTIFACT_NAMES
         if prior_path is not None:
+            assert report["prior_run_artifact_readback"] == prior["artifact_readback"]
             assert report["prior_run_input_version_ids"] == ["v1"]
             assert report["input_version_ids"] == ["v2"]
         assert args.output.exists()
@@ -1144,3 +1161,85 @@ def test_verify_deadline_and_proactive_producer_notification_bindings(
         with pytest.raises(probe.ScheduledProfileProbeFailure):
             probe.verify(args)
         assert not args.output.exists()
+
+
+def _daily_artifact_fixture(run_id, version):
+    import hashlib
+    import json
+
+    docs = ["doc-1"]
+    files = {
+        "daily-plan.docx": b"docx artifact",
+        "daily-plan.pdf": b"pdf artifact",
+        "daily-plan.txt": ("updated text from " + version).encode(),
+        "source-manifest.json": json.dumps({
+            "skill_id": "daily_plan", "output_language": "en",
+            "delivery_status": "draft_ready",
+            "sources": [{"id": version, "document_id": docs[0]}],
+        }).encode(),
+    }
+    task = {
+        "id": "task-" + run_id, "state": "completed", "skill_id": "daily_plan", "output_language": "en",
+        "artifacts": [{
+            "id": run_id + "-" + str(index), "filename": name,
+            "byte_size": len(data), "sha256": hashlib.sha256(data).hexdigest(),
+        } for index, (name, data) in enumerate(files.items())],
+    }
+    run = {
+        "id": run_id, "state": "completed", "output_language": "en",
+        "document_ids": docs, "input_version_ids": [version],
+        "tool_results": [{
+            "tool": "daily_plan.create", "status": "completed", "resource_type": "task",
+            "resource_id": task["id"], "summary": {"task_state": "completed", "artifact_count": 4},
+        }],
+    }
+    response_bodies = {"/api/v1/artifacts/" + item["id"] + "/content": files[item["filename"]]
+                       for item in task["artifacts"]}
+    response_bodies["/api/v1/tasks/" + task["id"]] = task
+    return run, task, response_bodies
+
+
+@pytest.mark.parametrize("defect", [None, "missing_task", "duplicate_output", "missing_output",
+                                     "tampered_bytes", "wrong_source_pin", "wrong_language"])
+def test_daily_artifact_readback_keeps_only_owner_bound_hashes(defect):
+    import hashlib
+    import json
+    import httpx
+
+    run, task, responses = _daily_artifact_fixture("run-1", "v1")
+    if defect == "missing_task":
+        run["tool_results"] = []
+    elif defect == "duplicate_output":
+        task["artifacts"][1]["filename"] = task["artifacts"][0]["filename"]
+    elif defect == "missing_output":
+        task["artifacts"].pop()
+    elif defect == "tampered_bytes":
+        responses["/api/v1/artifacts/run-1-2/content"] = b"changed after completion"
+    elif defect == "wrong_source_pin":
+        path = "/api/v1/artifacts/run-1-3/content"
+        manifest = json.loads(responses[path])
+        manifest["sources"][0]["id"] = "wrong-version"
+        responses[path] = json.dumps(manifest).encode()
+        task["artifacts"][3].update(byte_size=len(responses[path]),
+                                    sha256=hashlib.sha256(responses[path]).hexdigest())
+    elif defect == "wrong_language":
+        task["output_language"] = "ar"
+
+    def transport(request):
+        assert request.method == "GET"
+        assert request.headers["authorization"] == "Bearer synthetic-token"
+        value = responses[request.url.path]
+        return (httpx.Response(200, content=value) if isinstance(value, bytes)
+                else httpx.Response(200, json=value))
+
+    with httpx.Client(base_url="https://stage.example.test", transport=httpx.MockTransport(transport)) as client:
+        if defect is None:
+            receipt = probe.read_daily_artifact_receipt(client, "synthetic-token", run, "en")
+            assert receipt == {"task_id": task["id"], "artifacts": {
+                item["filename"]: {key: item[key] for key in ("id", "sha256", "byte_size")}
+                for item in task["artifacts"]
+            }}
+            assert "updated text" not in json.dumps(receipt)
+        else:
+            with pytest.raises(probe.ScheduledProfileProbeFailure, match="artifact|task|language|source"):
+                probe.read_daily_artifact_receipt(client, "synthetic-token", run, "en")

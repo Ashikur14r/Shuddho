@@ -9,12 +9,14 @@ import argparse
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import httpx
 
 from scripts.staging_day7_two_day_gate import (
     GateFailure,
     next_paused_opportunity,
+    require_separate_report_destination,
     verify_two_day,
     write_private_report,
 )
@@ -79,15 +81,23 @@ def collect_paused_opportunity(args: argparse.Namespace) -> dict:
     if not case_ref or paused.get("operator_case_reference") != case_ref:
         raise ScheduledProfileProbeFailure("Operator case does not match paused routine.")
     try:
+        require_separate_report_destination(
+            args.output, args.first_evidence, args.second_evidence, args.pause_evidence,
+            args.rollout, args.provider_policy_plan,
+        )
         verify_two_day(first, second, paused, require_paused_opportunity=False)
         due = next_paused_opportunity(first, second)
     except GateFailure as error:
         raise ScheduledProfileProbeFailure(f"Pre-pause evidence rejected: {error}") from None
 
     catchup = first["catchup_window_seconds"]
-    if datetime.now(timezone.utc) < due + timedelta(seconds=catchup):
+    earliest = due + timedelta(seconds=catchup)
+    if datetime.now(timezone.utc) < earliest:
         raise ScheduledProfileProbeFailure(
-            "Next local scheduled opportunity and full catch-up window have not elapsed."
+            "Next local scheduled opportunity and full catch-up window have not elapsed. "
+            f"Next eligible check: {earliest.isoformat()} UTC / "
+            f"{earliest.astimezone(ZoneInfo('Asia/Dhaka')).isoformat()} Asia/Dhaka. "
+            "Re-run the same read-only command with the original arguments and an unused output path."
         )
     if env("SHUDDHO_STAGING_SYNTHETIC_ACCOUNT_LABEL").strip() != first["synthetic_account_label"]:
         raise ScheduledProfileProbeFailure("Synthetic account label changed after pause.")

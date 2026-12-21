@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from uuid import NAMESPACE_URL, uuid5
 
 import pytest
 
@@ -84,6 +85,7 @@ def test_select_automation_requires_exact_trigger_grant():
 
 
 def test_transition_evidence_requires_one_completed_occurrence_and_completion_notice():
+    completion_id = str(uuid5(NAMESPACE_URL, "shuddho:email-complete:occ-new:run-new"))
     state = {
         "capability": "email_read",
         "automation_id": "automation-1",
@@ -120,9 +122,15 @@ def test_transition_evidence_requires_one_completed_occurrence_and_completion_no
         ],
         "notifications": [
             {
-                "id": "notice-new",
+                "id": "notice-start",
                 "automation_id": "automation-1",
                 "occurrence_id": "occ-new",
+                "kind": "automation_started",
+            },
+            {
+                "id": completion_id,
+                "automation_id": "automation-1",
+                "occurrence_id": None,
                 "kind": "automation_completed",
             },
             {
@@ -137,7 +145,8 @@ def test_transition_evidence_requires_one_completed_occurrence_and_completion_no
     evidence = probe.transition_evidence(state, current)
     assert evidence["occurrence_id"] == "occ-new"
     assert evidence["run_id"] == "run-new"
-    assert evidence["completion_notification_id"] == "notice-new"
+    assert evidence["completion_notification_id"] == completion_id
+    assert evidence["started_notification_id"] == "notice-start"
     assert evidence["trigger_event_id"] == "provider-event-row-1"
     assert evidence["new_snapshot_ids"] == ["new"]
 
@@ -165,3 +174,65 @@ def test_transition_evidence_rejects_duplicate_new_occurrences():
     }
     with pytest.raises(probe.ProactiveReadProbeFailure, match="exactly one"):
         probe.transition_evidence(state, current)
+
+
+@pytest.mark.parametrize("capability,profile,trigger", [
+    ("email_read", "email", "event"),
+    ("calendar_read", "meeting", "meeting"),
+])
+@pytest.mark.parametrize("defect", [
+    None, "duplicate_start", "extra_completion", "wrong_completion_id",
+    "completion_claims_occurrence", "missing_start", "missing_run",
+])
+def test_transition_evidence_matches_real_start_finish_contract(capability, profile, trigger, defect):
+    occurrence_id, run_id = "occ-real", "run-real"
+    completion_id = str(uuid5(NAMESPACE_URL, f"shuddho:{profile}-complete:{occurrence_id}:{run_id}"))
+    state = {
+        "capability": capability,
+        "automation_id": "automation-1",
+        "baseline": {
+            "snapshot_signatures": [], "snapshot_ids": [], "occurrence_ids": [],
+            "notification_ids": [], "run_ids": [],
+        },
+    }
+    current = {
+        "snapshots": [{"id": "new", "provider_version": "1", "sha256": "abc"}],
+        "history": [{
+            "occurrence_id": occurrence_id, "trigger_type": trigger,
+            "trigger_event_id": "event-real" if trigger == "event" else None,
+            "trigger_snapshot_id": "new" if trigger == "meeting" else None,
+            "run_id": run_id, "run_state": "completed",
+        }],
+        "notifications": [
+            {"id": "start-real", "automation_id": "automation-1",
+             "occurrence_id": occurrence_id, "kind": "automation_started"},
+            {"id": completion_id, "automation_id": "automation-1",
+             "occurrence_id": None, "kind": "automation_completed"},
+            # Other automations should not inflate the count.
+            {"id": "other-notice", "automation_id": "automation-2",
+             "occurrence_id": "other-occ", "kind": "automation_completed"},
+        ],
+        "runs": [{"id": run_id}],
+    }
+    if defect == "duplicate_start":
+        current["notifications"].append({**current["notifications"][0], "id": "duplicate-start"})
+    elif defect == "extra_completion":
+        current["notifications"].append({**current["notifications"][1], "id": "unrelated-completion"})
+    elif defect == "wrong_completion_id":
+        current["notifications"][1]["id"] = "wrong-completion"
+    elif defect == "completion_claims_occurrence":
+        current["notifications"][1]["occurrence_id"] = occurrence_id
+    elif defect == "missing_start":
+        current["notifications"].pop(0)
+    elif defect == "missing_run":
+        current["runs"] = []
+    if defect:
+        with pytest.raises(probe.ProactiveReadProbeFailure):
+            probe.transition_evidence(state, current)
+    else:
+        evidence = probe.transition_evidence(state, current)
+        assert evidence["occurrence_id"] == occurrence_id
+        assert evidence["run_id"] == run_id
+        assert evidence["completion_notification_id"] == completion_id
+        assert evidence["started_notification_id"] == "start-real"
+        assert evidence["new_notification_count"] == 2

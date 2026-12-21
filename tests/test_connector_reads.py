@@ -26,7 +26,7 @@ from services.coworker.action_schemas import OAuthFinish, OAuthStart
 from services.coworker.actions import ActionService
 from services.coworker.agent_repository import AgentRepository
 from services.coworker.agent_schemas import AgentRunCreate
-from services.coworker.automation_schemas import AutomationCreate
+from services.coworker.automation_schemas import AutomationCreate, AutomationPatch
 from services.coworker.connector_read_schemas import ConnectorReadGrantCreate
 from services.coworker.connector_reads import ConnectorReadRepository, ConnectorReadService
 from services.coworker.connector_push import GooglePushVerifier
@@ -50,7 +50,7 @@ from services.coworker.google_actions import (
     USERINFO_URL,
 )
 from services.coworker.permission_gateway import PermissionGateway
-from services.coworker.models import Account, AgentRun, Automation, AutomationOccurrence, Connection, ConnectorCursor, ConnectorEvent, ConnectorReadGrant, ConnectorSnapshot, ConnectorSubscription, Document, DocumentVersion, ExternalAction, Notification, NotificationOutbox, PersonalGoal, Project, ProjectResource, Workspace, utcnow
+from services.coworker.models import Account, AgentOutbox, AgentRun, Automation, AutomationOccurrence, Connection, ConnectorCursor, ConnectorEvent, ConnectorReadGrant, ConnectorSnapshot, ConnectorSubscription, Document, DocumentVersion, ExternalAction, Notification, NotificationOutbox, PersonalGoal, Project, ProjectResource, Workspace, utcnow
 
 
 class ReadGoogle:
@@ -1182,6 +1182,26 @@ def test_meeting_coworker_prepares_one_exact_upcoming_calendar_snapshot(
         assert len(completed) == 1
         assert completed[0].title == "Meeting preparation ready"
 
+    # A delayed old scan must not be interpreted as the newly reviewed
+    # reminder profile, nor throw because the meeting profile was replaced.
+    updated = container.automations.update(
+        owner, automation["id"],
+        AutomationPatch(
+            expected_revision=automation["revision"],
+            run_profile="reminder",
+            schedule={"kind": "daily", "hour": 8, "minute": 0},
+        ),
+    )
+    assert updated["revision"] == automation["revision"] + 1
+    assert container.automations.accept_occurrence(
+        automation["id"], automation["revision"], scan_at,
+    ) == {"state": "suppressed", "reason": "automation_inactive", "meetings": []}
+    with container.repository.sessions() as db:
+        assert db.scalars(select(AgentRun.id).where(AgentRun.goal_id == goal["id"])).all() == [run_id]
+        assert len(db.scalars(select(Notification).where(
+            Notification.automation_id == automation["id"],
+        )).all()) == 2
+
 
 def test_scheduled_briefing_uses_only_selected_connected_read_context(container):
     enable_reads(container)
@@ -1719,6 +1739,53 @@ def test_connected_event_occurrence_recovers_after_process_loss(container):
             AutomationOccurrence.automation_id == automation["id"],
         ))
         assert occurrence.run_id == runs[0].id
+
+
+def test_connected_event_ack_loss_replays_original_run_after_pause(container, monkeypatch):
+    enable_reads(container)
+    container.connector_reads.push_verifier = AllowPush()
+    owner = account(container)
+    connection = connect_read(container, owner)
+    grant = create_grant(container, owner, connection)
+    asyncio.run(container.connector_reads.sync(owner, grant["id"], force_full=True))
+    asyncio.run(container.connector_reads.subscribe(owner, grant["id"]))
+    goal, automation = _create_event_automation(container, owner, grant)
+    event = _one_gmail_event(container, "event-committed-ack-loss")
+    repository = container.automations
+    original_create = repository.agent.create
+    committed = []
+
+    def lose_create_ack(*args, **kwargs):
+        run, created = original_create(*args, **kwargs)
+        assert created
+        committed.append(run["id"])
+        raise RuntimeError("simulated lost committed event acknowledgement")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(repository.agent, "create", lose_create_ack)
+        with pytest.raises(RuntimeError, match="lost committed event acknowledgement"):
+            repository.accept_event_occurrence(automation["id"], automation["revision"], event["id"])
+    paused = repository.pause(owner, automation["id"], automation["revision"])
+    assert paused["state"] == "paused"
+    result = repository.accept_event_occurrence(automation["id"], automation["revision"], event["id"])
+    assert result["state"] == "accepted" and result["replayed"] is True
+    assert len(committed) == 1 and result["run_id"] == committed[0]
+    with container.repository.sessions() as db:
+        occurrence = db.scalars(select(AutomationOccurrence).where(
+            AutomationOccurrence.automation_id == automation["id"],
+        )).one()
+        assert occurrence.id == result["occurrence_id"]
+        assert occurrence.run_id == committed[0]
+        assert occurrence.trigger_event_id == event["id"]
+        run = db.scalars(select(AgentRun).where(AgentRun.goal_id == goal["id"])).one()
+        assert run.id == committed[0] and db.get(AgentOutbox, run.id) is not None
+        notice = db.scalars(select(Notification).where(
+            Notification.automation_id == automation["id"],
+        )).one()
+        assert notice.kind == "automation_started"
+        assert notice.occurrence_id == occurrence.id
+        assert db.get(NotificationOutbox, notice.id) is not None
+        assert db.scalars(select(ExternalAction)).all() == []
 
 
 def test_event_automation_consumer_failure_retries_after_cursor_advanced(container):

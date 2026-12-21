@@ -2538,6 +2538,196 @@ def test_weekly_briefing_parallel_retries_commit_one_goal_and_schedule(repositor
         assert outbox.delivered and outbox.desired_revision == cancelled["revision"]
 
 
+def test_automation_admission_lock_contention_retries_without_partial_run(repository, monkeypatch):
+    from services.coworker.agent_repository import AgentRepository
+    from services.coworker.automation_repository import AutomationRepository
+    from services.coworker.automation_schemas import AutomationCreate
+    from services.coworker.goal_repository import GoalRepository
+    from services.coworker.goal_schemas import GoalCreate
+    from services.coworker.models import AgentOutbox, AgentRun, Automation, AutomationOccurrence
+    from services.coworker.notification_repository import NotificationRepository
+
+    settings = replace(repository.settings, automations_enabled=True,
+                       personal_goals_enabled=True, agent_runtime_enabled=True)
+    agent = AgentRepository(repository.sessions, settings)
+    schedules = AutomationRepository(
+        repository.sessions, settings, agent, NotificationRepository(repository.sessions, settings),
+    )
+    user = owner(repository)
+    goal, _ = GoalRepository(repository.sessions, settings).create(
+        user, GoalCreate(objective="Prepare a private report."), "contention-goal",
+    )
+    automation, _ = schedules.create(user, AutomationCreate(
+        goal_id=goal["id"], goal_revision=goal["revision"],
+        schedule={"kind": "daily", "hour": 8, "minute": 0, "weekdays": []},
+    ), "contention-automation")
+    due = utcnow().replace(microsecond=0)
+    create = agent.create
+
+    def create_while_automation_locked(*args, **kwargs):
+        # Existing admission can hold Automation and need an Account FK lock;
+        # the AgentRun creation transaction owns Account already. It must
+        # return retryable contention, rather than wait for the Automation row.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with repository.sessions.begin() as db:
+                db.scalar(select(Automation).where(
+                    Automation.id == automation["id"],
+                ).with_for_update())
+                return pool.submit(create, *args, **kwargs).result(timeout=15)
+
+    monkeypatch.setattr(agent, "create", create_while_automation_locked)
+    pending = schedules.accept_occurrence(automation["id"], automation["revision"], due)
+    assert pending["state"] == "accepting"
+    assert pending["reason"] == "automation_admission_busy" and pending["run_id"] is None
+    with repository.sessions.begin() as db:
+        assert db.scalar(select(func.count()).select_from(AgentRun).where(AgentRun.owner_id == user)) == 0
+        db.get(AutomationOccurrence, pending["occurrence_id"]).updated_at = utcnow() - timedelta(seconds=31)
+
+    monkeypatch.setattr(agent, "create", create)
+    reclaimed = [item for item in schedules.claim_buffered_occurrences() if item["automation_id"] == automation["id"]]
+    assert len(reclaimed) == 1
+    admitted = schedules.accept_occurrence(automation["id"], automation["revision"], due)
+    assert admitted["state"] == "accepted" and admitted["occurrence_id"] == pending["occurrence_id"]
+    with repository.sessions() as db:
+        assert db.scalar(select(func.count()).select_from(AgentRun).where(AgentRun.owner_id == user)) == 1
+        assert db.get(AgentOutbox, admitted["run_id"]) is not None
+    agent.delivered(admitted["run_id"])
+    with repository.sessions.begin() as db:
+        db.get(AgentRun, admitted["run_id"]).state = "cancelled"
+    cancelled = schedules.cancel(user, automation["id"], automation["revision"])
+    schedules.reconciliation_applied(automation["id"], cancelled["revision"], enabled=False)
+
+
+def test_weekly_completion_serializes_with_occurrence_publication(repository, monkeypatch):
+    """A worker cannot complete in the gap after admission checks the run but before it commits."""
+    from services.coworker.agent_repository import AgentRepository
+    from services.coworker.automation_repository import AutomationRepository
+    from services.coworker.automation_schemas import WeeklyBriefingCreate
+    from services.coworker.goal_repository import GoalRepository
+    from services.coworker.models import (
+        AgentRun, AutomationOccurrence, Document, DocumentVersion, Notification,
+        NotificationOutbox, ProjectResource, Workspace,
+    )
+    from services.coworker.notification_repository import NotificationRepository
+
+    settings = replace(
+        repository.settings, automations_enabled=True, personal_goals_enabled=True,
+        agent_runtime_enabled=True, intelligent_planner_enabled=True, agent_runtime_v3_enabled=True,
+        work_services_enabled=True, context_retrieval_enabled=True,
+    )
+    settings.validate()
+    agent = AgentRepository(repository.sessions, settings)
+    notifications = NotificationRepository(repository.sessions, settings)
+    schedules = AutomationRepository(repository.sessions, settings, agent, notifications)
+    goals = GoalRepository(repository.sessions, settings)
+    user = owner(repository)
+    project, doc = str(uuid4()), str(uuid4())
+    with repository.sessions.begin() as db:
+        workspace = db.scalar(select(Workspace.id).where(Workspace.owner_id == user))
+        db.add(Project(id=project, owner_id=user, name="Completion contention",
+                       idempotency_key="completion-project", fingerprint="b" * 64))
+        db.add(Document(id=doc, owner_id=user, workspace_id=workspace, filename="plan.txt"))
+        db.flush()
+        db.add(ProjectResource(project_id=project, owner_id=user, resource_type="document", resource_id=doc))
+        db.add(DocumentVersion(id=str(uuid4()), document_id=doc, owner_id=user, kind="txt",
+                               state="uploaded", object_key="completion/" + doc, sha256="f" * 64,
+                               byte_size=2, expires_at=utcnow() + timedelta(days=30)))
+    review = WeeklyBriefingCreate(
+        project_id=project, document_ids=[doc], objective="Prepare a private report.",
+        first_due_at=(utcnow() + timedelta(days=1)).replace(second=0, microsecond=0), output_language="es",
+    )
+    automation, _ = schedules.create_weekly_briefing(goals, user, review, "completion-message")
+    due = utcnow().replace(microsecond=0)
+    engine = repository.sessions.kw["bind"]
+    run_created, link_locked, release_link, worker_attempted = Event(), Event(), Event(), Event()
+    identity = {}
+    create = agent.create
+
+    def record_committed_run(*args, **kwargs):
+        # Construct a historical exact replay, before atomic linkage existed.
+        legacy_kwargs = dict(kwargs)
+        legacy_kwargs.pop("automation_occurrence_id")
+        legacy_kwargs.pop("finalize_automation")
+        legacy, created = create(*args, **legacy_kwargs)
+        assert created
+        run, replay_created = create(*args, **kwargs)
+        assert not replay_created and run["id"] == legacy["id"]
+        identity["run_id"] = run["id"]
+        run_created.set()
+        return run, replay_created
+
+    monkeypatch.setattr(agent, "create", record_committed_run)
+
+    def publish():
+        identity["admission_thread"] = get_ident()
+        return schedules.accept_occurrence(automation["id"], automation["revision"], due)
+
+    def complete():
+        identity["worker_thread"] = get_ident()
+        with repository.sessions.begin() as db:
+            identity["worker_pid"] = db.scalar(text("SELECT pg_backend_pid()"))
+            # Inject the durable completion transition under the same run lock
+            # as AgentRepository.complete_run; tool execution is not part of this
+            # row-lock regression (covered separately by the Runtime tests).
+            run = db.scalar(select(AgentRun).where(
+                AgentRun.id == identity["run_id"],
+            ).with_for_update())
+            run.state = "completed"
+        schedules.notify_run_completed(identity["run_id"])
+
+    def is_run_lock(statement):
+        return "cw_agent_runs" in statement and "FOR UPDATE" in statement.upper()
+
+    def before_cursor(_conn, _cursor, statement, _params, _context, _executemany):
+        if get_ident() == identity.get("worker_thread") and is_run_lock(statement):
+            worker_attempted.set()
+
+    def after_cursor(_conn, _cursor, statement, _params, _context, _executemany):
+        if (get_ident() == identity.get("admission_thread") and run_created.is_set()
+                and is_run_lock(statement)):
+            link_locked.set()
+            assert release_link.wait(15), "timed out waiting to publish the occurrence"
+
+    event.listen(engine, "before_cursor_execute", before_cursor)
+    event.listen(engine, "after_cursor_execute", after_cursor)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            published = pool.submit(publish)
+            try:
+                assert run_created.wait(15)
+                assert link_locked.wait(15), "publication did not lock the admitted run"
+                completed = pool.submit(complete)
+                assert worker_attempted.wait(15)
+                _wait_for_postgres_lock(engine, identity["worker_pid"])
+            finally:
+                release_link.set()
+            accepted = published.result(timeout=15)
+            completed.result(timeout=15)
+    finally:
+        release_link.set()
+        event.remove(engine, "before_cursor_execute", before_cursor)
+        event.remove(engine, "after_cursor_execute", after_cursor)
+
+    assert accepted["state"] == "accepted" and accepted["run_id"] == identity["run_id"]
+    # Replay both durable messages in parallel; the same notice is authoritative.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        replay = pool.submit(schedules.accept_occurrence, automation["id"], automation["revision"], due)
+        callback = pool.submit(schedules.notify_run_completed, identity["run_id"])
+        assert replay.result(timeout=15)["run_id"] == identity["run_id"]
+        callback.result(timeout=15)
+    with repository.sessions() as db:
+        assert db.scalar(select(func.count()).select_from(AutomationOccurrence).where(
+            AutomationOccurrence.automation_id == automation["id"],
+        )) == 1
+        notices = db.scalars(select(Notification).where(Notification.automation_id == automation["id"])).all()
+        assert len(notices) == 1 and notices[0].kind == "automation_completed"
+        assert notices[0].occurrence_id == accepted["occurrence_id"]
+        assert db.get(NotificationOutbox, notices[0].id) is not None
+
+    cancelled = schedules.cancel(user, automation["id"], automation["revision"])
+    schedules.reconciliation_applied(automation["id"], cancelled["revision"], enabled=False)
+
+
 @pytest.mark.parametrize("operation", ["cancel", "steer", "cancel_child"])
 def test_conversation_control_does_not_deadlock_worker_with_owner_fk_lock(repository, operation):
     """Actual PostgreSQL cycle: worker locks Run/Task, controller locks Account.
@@ -2665,3 +2855,69 @@ def test_conversation_control_does_not_deadlock_worker_with_owner_fk_lock(reposi
     else:
         assert result["state"] == "cancelled"
         assert control_call(after["event_sequence"])["state"] == "cancelled"
+
+
+def test_schedule_run_and_start_notice_commit_together_before_ack(repository, monkeypatch):
+    """The dispatch, link and notice are visible together to a second PG session."""
+    from services.coworker.agent_repository import AgentRepository
+    from services.coworker.automation_repository import AutomationRepository
+    from services.coworker.automation_schemas import AutomationCreate
+    from services.coworker.goal_repository import GoalRepository
+    from services.coworker.goal_schemas import GoalCreate
+    from services.coworker.models import AgentOutbox, AgentRun, AutomationOccurrence, Notification, NotificationOutbox
+    from services.coworker.notification_repository import NotificationRepository
+
+    settings = replace(repository.settings, automations_enabled=True,
+                       personal_goals_enabled=True, agent_runtime_enabled=True)
+    agent = AgentRepository(repository.sessions, settings)
+    schedules = AutomationRepository(
+        repository.sessions, settings, agent, NotificationRepository(repository.sessions, settings),
+    )
+    user = owner(repository)
+    goal, _ = GoalRepository(repository.sessions, settings).create(
+        user, GoalCreate(objective="Prepare a private report."), "atomic-goal",
+    )
+    automation, _ = schedules.create(user, AutomationCreate(
+        goal_id=goal["id"], goal_revision=goal["revision"],
+        schedule={"kind": "daily", "hour": 8, "minute": 0, "weekdays": []},
+    ), "atomic-automation")
+    due = utcnow().replace(microsecond=0)
+    create = agent.create
+    identity = {}
+
+    def committed_ack_lost(*args, **kwargs):
+        run, created = create(*args, **kwargs)
+        assert created
+        identity["run"] = run["id"]
+        with repository.sessions() as db:
+            occurrence = db.scalar(select(AutomationOccurrence).where(
+                AutomationOccurrence.automation_id == automation["id"],
+            ))
+            assert occurrence.state == "accepted" and occurrence.run_id == run["id"]
+            identity["occurrence"] = occurrence.id
+            assert db.get(AgentOutbox, run["id"]) is not None
+            notice = db.scalar(select(Notification).where(Notification.occurrence_id == occurrence.id))
+            assert notice is not None and notice.kind == "automation_started"
+            assert db.get(NotificationOutbox, notice.id) is not None
+        raise ConnectionError("synthetic committed acknowledgement loss")
+
+    monkeypatch.setattr(agent, "create", committed_ack_lost)
+    try:
+        with pytest.raises(ConnectionError, match="acknowledgement loss"):
+            schedules.accept_occurrence(automation["id"], automation["revision"], due)
+        paused = schedules.pause(user, automation["id"], automation["revision"])
+        monkeypatch.setattr(agent, "create", create)
+        replay = schedules.accept_occurrence(automation["id"], automation["revision"], due)
+        assert replay["state"] == "accepted" and replay["replayed"]
+        assert replay["run_id"] == identity["run"] and replay["occurrence_id"] == identity["occurrence"]
+        with repository.sessions() as db:
+            assert db.scalar(select(func.count()).select_from(AgentRun).where(AgentRun.owner_id == user)) == 1
+            assert db.scalar(select(func.count()).select_from(Notification).where(Notification.automation_id == automation["id"])) == 1
+    finally:
+        if "run" in identity:
+            agent.delivered(identity["run"])
+            with repository.sessions.begin() as db:
+                db.get(AgentRun, identity["run"]).state = "cancelled"
+        current = schedules.get(user, automation["id"])
+        cancelled = schedules.cancel(user, automation["id"], current["revision"])
+        schedules.reconciliation_applied(automation["id"], cancelled["revision"], enabled=False)

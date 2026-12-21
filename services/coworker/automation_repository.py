@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Callable
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from uuid import NAMESPACE_URL, uuid4, uuid5
@@ -1181,13 +1182,51 @@ class AutomationRepository:
                 snapshot_ids.extend(selected)
         return used_grants, snapshot_ids
 
+    @staticmethod
+    def _occurrence_overlap(
+        db: Session, automation_id: str, occurrence: AutomationOccurrence | None,
+        *, recovering: bool = False,
+    ) -> bool:
+        # An occurrence reserves the overlap slot as soon as its accepting row
+        # commits, before AgentRepository.create commits or links its run. A
+        # retry of that occurrence owns its own reservation. If legacy data has
+        # several unlinked accepting rows, recover the oldest one first.
+        pending = and_(
+            AutomationOccurrence.run_id.is_(None),
+            AutomationOccurrence.state == "accepting",
+        )
+        if recovering and occurrence is not None:
+            pending = and_(pending, or_(
+                AutomationOccurrence.created_at < occurrence.created_at,
+                and_(AutomationOccurrence.created_at == occurrence.created_at,
+                     AutomationOccurrence.id < occurrence.id),
+            ))
+        query = select(AutomationOccurrence.id).outerjoin(
+            AgentRun, AgentRun.id == AutomationOccurrence.run_id,
+        ).where(
+            AutomationOccurrence.automation_id == automation_id,
+            or_(AgentRun.state.not_in({"completed", "failed", "cancelled"}), pending),
+        )
+        if occurrence is not None:
+            query = query.where(AutomationOccurrence.id != occurrence.id)
+        return db.scalar(query.limit(1)) is not None
+
     def _record_occurrence_admission_error(
         self,
         occurrence_id: str,
         error: CoworkerError,
     ) -> dict:
         """Persist retryable capacity pressure without losing the occurrence."""
-        retryable = error.code == "active_agent_limit" and error.status_code == 429
+        retryable = (error.code, error.status_code) in {
+            ("active_agent_limit", 429), ("automation_admission_busy", 503),
+        }
+        skipped_reasons = {
+            "automation_admission_stale_revision": "stale_revision",
+            "automation_admission_not_active": "not_active",
+            "automation_admission_expired": "expired",
+            "automation_admission_kill_switch": "kill_switch",
+        }
+        skipped_reason = skipped_reasons.get(error.code)
         with self.sessions.begin() as db:
             occurrence = db.scalar(
                 select(AutomationOccurrence)
@@ -1210,6 +1249,16 @@ class AutomationRepository:
                     "reason": occurrence.reason,
                     "replayed": True,
                 }
+            if occurrence.state == "buffered" and error.code in {
+                "automation_admission_busy", "automation_admission_closed",
+            }:
+                # A concurrent admission may have already buffered this row.
+                # Guard contention does not promote or terminalize that buffer.
+                return {
+                    "occurrence_id": occurrence.id, "run_id": None,
+                    "state": occurrence.state, "reason": occurrence.reason,
+                    "replayed": True,
+                }
             if occurrence.state not in {"accepting", "buffered"}:
                 return {
                     "occurrence_id": occurrence.id,
@@ -1219,15 +1268,16 @@ class AutomationRepository:
                     "replayed": True,
                 }
 
-            state = "accepting" if retryable else "blocked"
+            state = "accepting" if retryable else "skipped" if skipped_reason else "blocked"
+            reason = skipped_reason or error.code
             occurrence.state = state
-            occurrence.reason = error.code[:80]
+            occurrence.reason = reason[:80]
             occurrence.updated_at = utcnow()
             return {
                 "occurrence_id": occurrence.id,
                 "run_id": None,
                 "state": state,
-                "reason": error.code,
+                "reason": reason,
                 "replayed": False,
             }
 
@@ -1263,6 +1313,77 @@ class AutomationRepository:
             ]
         for automation in matches:
             self.accept_event_occurrence(automation.id, automation.revision, event_id)
+
+    def _admission_finalizer(
+        self, observed_at: datetime, *, title: str | None = None,
+        message: str | None = None, ttl_days: int = 30,
+    ) -> Callable[[Session, Automation, AutomationOccurrence, AgentRun], None]:
+        """Settle one reservation inside the AgentRun/outbox transaction."""
+        def finalize(db: Session, automation: Automation, occurrence: AutomationOccurrence, run: AgentRun) -> None:
+            if (
+                occurrence.owner_id != run.owner_id
+                or automation.owner_id != run.owner_id
+                or occurrence.automation_id != automation.id
+                or occurrence.state != "accepting"
+                or occurrence.run_id is not None
+            ):
+                raise CoworkerError("automation_admission_closed", "This occurrence is no longer admissible.", 409)
+            occurrence.run_id = run.id
+            occurrence.state = "accepted"
+            occurrence.reason = None
+            occurrence.updated_at = utcnow()
+            # Briefings reserve their occurrence-bound notice for completion.
+            if title is not None and message is not None:
+                visible_at = self.notifications.visible_at_after_quiet_hours(
+                    observed_at, automation.timezone, automation.quiet_hours,
+                )
+                self.notifications.enqueue_pending(
+                    db, owner=run.owner_id, workspace_id=automation.workspace_id,
+                    automation_id=automation.id, occurrence_id=occurrence.id,
+                    kind="automation_started", title=title, message=message,
+                    visible_at=visible_at, expires_at=visible_at + timedelta(days=ttl_days),
+                )
+            # Only legacy exact replays can already have a completed run here.
+            if run.state == "completed":
+                self._enqueue_completion_if_completed(db, automation, occurrence)
+        return finalize
+
+    def _read_admission(
+        self, owner: str, automation_id: str, occurrence_id: str,
+        run_id: str, created: bool,
+        finalize: Callable[[Session, Automation, AutomationOccurrence, AgentRun], None],
+    ) -> dict:
+        if created:
+            return {"occurrence_id": occurrence_id, "run_id": run_id, "state": "accepted",
+                    "reason": None, "replayed": False}
+        # Reconcile a historical unlinked run only after its exact fingerprint
+        # was checked by AgentRepository. Never recover by idempotency key alone.
+        with self.sessions.begin() as db:
+            automation = self._automation(db, owner, automation_id, lock=True)
+            occurrence = db.scalar(select(AutomationOccurrence).where(
+                AutomationOccurrence.id == occurrence_id,
+                AutomationOccurrence.automation_id == automation.id,
+                AutomationOccurrence.owner_id == owner,
+            ).with_for_update())
+            if occurrence is None:
+                raise CoworkerError("automation_occurrence_lost", "Occurrence state was unavailable.", 503)
+            if occurrence.run_id is not None:
+                if occurrence.run_id != run_id:
+                    raise CoworkerError("automation_admission_conflict", "The occurrence already has a different run.", 409)
+                return {"occurrence_id": occurrence.id, "run_id": occurrence.run_id,
+                        "state": occurrence.state, "reason": occurrence.reason, "replayed": True}
+            if occurrence.state != "accepting":
+                return {"occurrence_id": occurrence.id, "run_id": None,
+                        "state": occurrence.state, "reason": occurrence.reason, "replayed": True}
+            # Legacy publication must serialize against worker completion.
+            run = db.scalar(select(AgentRun).where(
+                AgentRun.id == run_id, AgentRun.owner_id == owner,
+            ).with_for_update())
+            if run is None:
+                raise CoworkerError("automation_occurrence_lost", "Occurrence run was unavailable.", 503)
+            finalize(db, automation, occurrence, run)
+            return {"occurrence_id": occurrence.id, "run_id": run.id, "state": "accepted",
+                    "reason": None, "replayed": True}
 
     def accept_event_occurrence(self, automation_id: str, revision: int, event_id: str) -> dict:
         with self.sessions.begin() as db:
@@ -1382,6 +1503,7 @@ class AutomationRepository:
                     reason = reason or "email_not_relevant"
 
             due_at = aware(event.received_at) if event is not None else utcnow()
+            recovering = previous is not None
             if previous is None:
                 previous = AutomationOccurrence(
                     id=str(uuid4()), owner_id=automation.owner_id, automation_id=automation.id,
@@ -1393,14 +1515,7 @@ class AutomationRepository:
                 previous.state = "skipped"; previous.reason = reason; previous.updated_at = utcnow()
                 return {"occurrence_id": previous.id, "run_id": None, "state": "skipped", "reason": reason, "replayed": False}
 
-            active_run = db.scalar(select(AgentRun.id).join(
-                AutomationOccurrence, AutomationOccurrence.run_id == AgentRun.id,
-            ).where(
-                AutomationOccurrence.automation_id == automation.id,
-                AutomationOccurrence.id != previous.id,
-                AgentRun.state.not_in({"completed", "failed", "cancelled"}),
-            ).limit(1))
-            if active_run is not None:
+            if self._occurrence_overlap(db, automation.id, previous, recovering=recovering):
                 if automation.overlap_policy == "skip":
                     previous.state = "skipped"; previous.reason = "overlap"; previous.updated_at = utcnow()
                     return {"occurrence_id": previous.id, "run_id": None, "state": "skipped", "reason": "overlap", "replayed": False}
@@ -1421,9 +1536,6 @@ class AutomationRepository:
             output_language = automation.output_language
             objective = goal.objective
             grant_id = grant.id
-            workspace_id = automation.workspace_id
-            timezone_name = automation.timezone
-            quiet_hours = automation.quiet_hours
             document_ids = self._goal_document_ids(goal) if run_profile in {"email", "proactive"} else []
             snapshot_ids = (
                 self._email_thread_snapshot_ids(
@@ -1457,9 +1569,20 @@ class AutomationRepository:
                       "change recipients, mutate provider state, expose credentials, or perform any external action."
                 )
 
+        finalize = self._admission_finalizer(
+            due_at,
+            title=("Important email review started" if run_profile == "email" else
+                   "Goal-driven coworker started" if run_profile == "proactive" else
+                   "Connected update started bounded work"),
+            message=("Your personal agent started one bounded private email review. It cannot send anything without your explicit approval."
+                     if run_profile == "email" else
+                     "Your coworker started one bounded goal-driven run from an authorized connected change."
+                     if run_profile == "proactive" else
+                     "Your personal agent started one bounded run after an authorized connected update."),
+        )
         idempotency_key = f"automation-event:{automation_id}:{revision}:{event_id}"
         try:
-            run, _ = self.agent.create(
+            run, created = self.agent.create(
                 owner,
                 AgentRunCreate(
                     goal=objective,
@@ -1472,6 +1595,8 @@ class AutomationRepository:
                 idempotency_key,
                 persistent_goal_id=goal_id,
                 persistent_goal_revision=goal_revision,
+                automation_occurrence_id=previous.id,
+                finalize_automation=finalize,
                 tool_allowlist=(
                     ["report.create", "email.draft"]
                     if run_profile == "email"
@@ -1485,42 +1610,7 @@ class AutomationRepository:
         except CoworkerError as error:
             return self._record_occurrence_admission_error(previous.id, error)
 
-        with self.sessions.begin() as db:
-            occurrence = db.scalar(select(AutomationOccurrence).where(
-                AutomationOccurrence.automation_id == automation_id,
-                AutomationOccurrence.occurrence_key == key,
-            ).with_for_update())
-            if occurrence is None:
-                raise CoworkerError("automation_occurrence_lost", "Connected-event occurrence state was unavailable.", 503)
-            occurrence.run_id = run["id"]; occurrence.state = "accepted"; occurrence.reason = None; occurrence.updated_at = utcnow()
-            visible_at = self.notifications.visible_at_after_quiet_hours(
-                due_at, timezone_name, quiet_hours,
-            )
-            self.notifications.enqueue_pending(
-                db,
-                owner=owner,
-                workspace_id=workspace_id,
-                automation_id=automation_id,
-                occurrence_id=occurrence.id,
-                kind="automation_started",
-                title=(
-                    "Important email review started"
-                    if run_profile == "email"
-                    else "Goal-driven coworker started"
-                    if run_profile == "proactive"
-                    else "Connected update started bounded work"
-                ),
-                message=(
-                    "Your personal agent started one bounded private email review. It cannot send anything without your explicit approval."
-                    if run_profile == "email"
-                    else "Your coworker started one bounded goal-driven run from an authorized connected change."
-                    if run_profile == "proactive"
-                    else "Your personal agent started one bounded run after an authorized connected update."
-                ),
-                visible_at=visible_at,
-                expires_at=visible_at + timedelta(days=30),
-            )
-            return {"occurrence_id": occurrence.id, "run_id": run["id"], "state": "accepted", "replayed": False}
+        return self._read_admission(owner, automation_id, previous.id, run["id"], created, finalize)
 
     def accept_meeting_scan(self, automation_id: str, revision: int, scan_at: datetime) -> dict:
         """Discover bounded upcoming meetings from one authorized calendar snapshot set."""
@@ -1529,6 +1619,8 @@ class AutomationRepository:
             automation = db.scalar(select(Automation).where(Automation.id == automation_id))
             if automation is None:
                 raise CoworkerError("automation_missing", "The Meeting Coworker automation no longer exists.", 404)
+            if automation.revision != revision:
+                return {"state": "suppressed", "reason": "automation_inactive", "meetings": []}
             if automation.run_profile != "meeting":
                 raise CoworkerError("meeting_profile_mismatch", "This automation is not a Meeting Coworker profile.", 409)
             try:
@@ -1727,10 +1819,7 @@ class AutomationRepository:
             owner = automation.owner_id
             goal_id = automation.goal_id
             goal_revision = automation.goal_revision
-            workspace_id = automation.workspace_id
             output_language = automation.output_language
-            timezone_name = automation.timezone
-            quiet_hours = automation.quiet_hours
             objective = (
                 goal.objective
                 + "\n\nPrepare the upcoming authorized calendar meeting. Produce an agenda, "
@@ -1739,9 +1828,13 @@ class AutomationRepository:
                   "Do not send email, edit the calendar, invite people, publish, book, or purchase anything."
             )
 
+        finalize = self._admission_finalizer(
+            admitted_at, title="Meeting preparation started",
+            message="Your personal agent started one bounded meeting-preparation run.", ttl_days=7,
+        )
         idempotency_key = f"automation-meeting:{automation_id}:{revision}:{key[:40]}"
         try:
-            run, _ = self.agent.create(
+            run, created = self.agent.create(
                 owner,
                 AgentRunCreate(
                     goal=objective,
@@ -1754,6 +1847,8 @@ class AutomationRepository:
                 idempotency_key,
                 persistent_goal_id=goal_id,
                 persistent_goal_revision=goal_revision,
+                automation_occurrence_id=previous.id,
+                finalize_automation=finalize,
                 tool_allowlist=["meeting.prepare"],
                 connector_snapshot_ids=connector_snapshot_ids,
                 derived_goal=True,
@@ -1761,47 +1856,7 @@ class AutomationRepository:
         except CoworkerError as error:
             return self._record_occurrence_admission_error(previous.id, error)
 
-        with self.sessions.begin() as db:
-            occurrence = db.scalar(select(AutomationOccurrence).where(
-                AutomationOccurrence.automation_id == automation_id,
-                AutomationOccurrence.occurrence_key == key,
-            ).with_for_update())
-            if occurrence is None:
-                raise CoworkerError(
-                    "automation_occurrence_lost",
-                    "Meeting preparation occurrence state was unavailable.",
-                    503,
-                )
-            # The Agent run is already durably queued. Connector revocation is
-            # rechecked again by context retrieval before planner use; a provider
-            # update racing this commit cannot create write authority.
-            occurrence.run_id = run["id"]
-            occurrence.state = "accepted"
-            occurrence.reason = None
-            occurrence.updated_at = utcnow()
-            visible_at = self.notifications.visible_at_after_quiet_hours(
-                admitted_at,
-                timezone_name,
-                quiet_hours,
-            )
-            self.notifications.enqueue_pending(
-                db,
-                owner=owner,
-                workspace_id=workspace_id,
-                automation_id=automation_id,
-                occurrence_id=occurrence.id,
-                kind="automation_started",
-                title="Meeting preparation started",
-                message="Your personal agent started one bounded meeting-preparation run.",
-                visible_at=visible_at,
-                expires_at=visible_at + timedelta(days=7),
-            )
-            return {
-                "occurrence_id": occurrence.id,
-                "run_id": run["id"],
-                "state": "accepted",
-                "replayed": False,
-            }
+        return self._read_admission(owner, automation_id, previous.id, run["id"], created, finalize)
 
     def accept_deadline_scan(
         self,
@@ -1968,16 +2023,7 @@ class AutomationRepository:
                     "replayed": True,
                 }
 
-            active_query = select(AgentRun.id).join(
-                AutomationOccurrence, AutomationOccurrence.run_id == AgentRun.id,
-            ).where(
-                AutomationOccurrence.automation_id == automation.id,
-                AgentRun.state.not_in({"completed", "failed", "cancelled"}),
-            )
-            if occurrence is not None:
-                active_query = active_query.where(AutomationOccurrence.id != occurrence.id)
-            active_run = db.scalar(active_query.limit(1))
-            if active_run is not None:
+            if self._occurrence_overlap(db, automation.id, occurrence, recovering=True):
                 return {"state": "no_action", "reason": "overlap", "run_id": None}
 
             if occurrence is None:
@@ -2028,16 +2074,17 @@ class AutomationRepository:
             goal_id = goal.id
             goal_revision = goal.revision
             output_language = automation.output_language
-            workspace_id = automation.workspace_id
-            timezone_name = automation.timezone
-            quiet_hours = automation.quiet_hours
             document_ids = self._goal_document_ids(goal)
             occurrence_id = occurrence.id
             key = occurrence.occurrence_key
 
+        finalize = self._admission_finalizer(
+            admitted_at, title="Deadline recovery plan started",
+            message="Your personal agent started one bounded deadline recovery-plan run.", ttl_days=7,
+        )
         idempotency_key = f"automation-deadline:{automation_id}:{revision}:{key[:40]}"
         try:
-            run, _ = self.agent.create(
+            run, created = self.agent.create(
                 owner,
                 AgentRunCreate(
                     goal=objective,
@@ -2050,56 +2097,15 @@ class AutomationRepository:
                 idempotency_key,
                 persistent_goal_id=goal_id,
                 persistent_goal_revision=goal_revision,
+                automation_occurrence_id=occurrence_id,
+                finalize_automation=finalize,
                 tool_allowlist=["daily_plan.create"],
                 derived_goal=True,
             )
         except CoworkerError as error:
             return self._record_occurrence_admission_error(occurrence_id, error)
 
-        with self.sessions.begin() as db:
-            occurrence = db.scalar(select(AutomationOccurrence).where(
-                AutomationOccurrence.id == occurrence_id,
-            ).with_for_update())
-            if occurrence is None:
-                raise CoworkerError(
-                    "automation_occurrence_lost",
-                    "Deadline occurrence state was unavailable.",
-                    503,
-                )
-            if occurrence.run_id is not None or occurrence.state != "accepting":
-                return {
-                    "occurrence_id": occurrence.id,
-                    "run_id": occurrence.run_id,
-                    "state": occurrence.state,
-                    "reason": occurrence.reason,
-                    "replayed": True,
-                }
-            occurrence.run_id = run["id"]
-            occurrence.state = "accepted"
-            occurrence.reason = None
-            occurrence.updated_at = utcnow()
-            visible_at = self.notifications.visible_at_after_quiet_hours(
-                admitted_at, timezone_name, quiet_hours,
-            )
-            self.notifications.enqueue_pending(
-                db,
-                owner=owner,
-                workspace_id=workspace_id,
-                automation_id=automation_id,
-                occurrence_id=occurrence.id,
-                kind="automation_started",
-                title="Deadline recovery plan started",
-                message="Your personal agent started one bounded deadline recovery-plan run.",
-                visible_at=visible_at,
-                expires_at=visible_at + timedelta(days=7),
-            )
-        return {
-            "occurrence_id": occurrence_id,
-            "run_id": run["id"],
-            "state": "accepted",
-            "reason": None,
-            "replayed": False,
-        }
+        return self._read_admission(owner, automation_id, occurrence_id, run["id"], created, finalize)
 
     def reminder_notification_source_allowed(
         self,
@@ -2278,9 +2284,14 @@ class AutomationRepository:
         """Idempotently accept one Temporal Schedule occurrence and wake one bounded run."""
         due_at = aware(due_at).astimezone(timezone.utc)
         with self.sessions() as db:
-            run_profile = db.scalar(select(Automation.run_profile).where(
-                Automation.id == automation_id,
-            ))
+            # An immutable schedule delivery must replay its original profile.
+            row = db.execute(select(Automation.run_profile, AutomationRevision.snapshot).outerjoin(
+                AutomationRevision,
+                (AutomationRevision.automation_id == Automation.id)
+                & (AutomationRevision.owner_id == Automation.owner_id)
+                & (AutomationRevision.revision == revision),
+            ).where(Automation.id == automation_id)).one_or_none()
+            run_profile = (row[1] or {}).get("run_profile", row[0]) if row is not None else None
         if run_profile == "reminder":
             return self.accept_reminder_occurrence(automation_id, revision, due_at)
         if run_profile == "meeting":
@@ -2303,6 +2314,7 @@ class AutomationRepository:
                         "occurrence_id": previous.id, "run_id": None, "state": previous.state,
                         "reason": previous.reason, "replayed": True,
                     }
+            recovering = previous is not None
             if previous is None:
                 previous = AutomationOccurrence(
                     id=str(uuid4()), owner_id=row.owner_id, automation_id=row.id, automation_revision=revision,
@@ -2389,17 +2401,10 @@ class AutomationRepository:
                       "external actions."
                 )
             proactive_tool_allowlist = list(row.tool_allowlist or []) if run_profile == "proactive" else []
-            active_run = db.scalar(select(AgentRun.id).join(
-                AutomationOccurrence, AutomationOccurrence.run_id == AgentRun.id,
-            ).where(
-                AutomationOccurrence.automation_id == row.id,
-                AutomationOccurrence.id != previous.id,
-                AgentRun.state.not_in({"completed", "failed", "cancelled"}),
-            ).limit(1))
             if reason:
                 previous.state = "skipped"; previous.reason = reason; previous.updated_at = utcnow()
                 return {"occurrence_id": previous.id, "run_id": None, "state": "skipped", "reason": reason, "replayed": False}
-            if active_run is not None:
+            if self._occurrence_overlap(db, row.id, previous, recovering=recovering):
                 if row.overlap_policy == "skip":
                     previous.state = "skipped"; previous.reason = "overlap"; previous.updated_at = utcnow()
                     return {"occurrence_id": previous.id, "run_id": None, "state": "skipped", "reason": "overlap", "replayed": False}
@@ -2414,9 +2419,17 @@ class AutomationRepository:
                 previous.state = "buffered"; previous.reason = "overlap"; previous.updated_at = utcnow()
                 return {"occurrence_id": previous.id, "run_id": None, "state": "buffered", "reason": "overlap", "replayed": False}
 
+        finalize = self._admission_finalizer(
+            due_at,
+            title=(None if run_profile == "briefing" else
+                   "Goal-driven coworker started" if run_profile == "proactive" else "Scheduled work started"),
+            message=(None if run_profile == "briefing" else
+                     "Your coworker started one bounded goal-driven run from the reviewed schedule."
+                     if run_profile == "proactive" else "Your personal agent started the scheduled bounded run."),
+        )
         idempotency_key = f"automation:{automation_id}:{revision}:{self.occurrence_key(owner, automation_id, revision, due_at)[:40]}"
         try:
-            run, _ = self.agent.create(
+            run, created = self.agent.create(
                 owner,
                 AgentRunCreate(
                     goal=objective,
@@ -2429,6 +2442,8 @@ class AutomationRepository:
                 idempotency_key,
                 persistent_goal_id=goal_id,
                 persistent_goal_revision=goal_revision,
+                automation_occurrence_id=previous.id,
+                finalize_automation=finalize,
                 tool_allowlist=(
                     ["daily_plan.create"]
                     if run_profile == "briefing"
@@ -2441,107 +2456,103 @@ class AutomationRepository:
         except CoworkerError as error:
             return self._record_occurrence_admission_error(previous.id, error)
 
-        with self.sessions.begin() as db:
-            occurrence = db.scalar(select(AutomationOccurrence).where(
-                AutomationOccurrence.automation_id == automation_id,
-                AutomationOccurrence.occurrence_key == self.occurrence_key(owner, automation_id, revision, due_at),
-            ).with_for_update())
-            if occurrence is None:
-                raise CoworkerError("automation_occurrence_lost", "Scheduled occurrence state was unavailable.", 503)
-            occurrence.run_id = run["id"]; occurrence.state = "accepted"; occurrence.reason = None; occurrence.updated_at = utcnow()
-            automation = db.get(Automation, automation_id)
-            # A briefing has one owner-visible notification per occurrence:
-            # the completion notice emitted by notify_run_completed. Because
-            # occurrence_id is unique in cw_notifications, an early start notice
-            # would occupy that row and suppress the completion notice.
-            if run_profile != "briefing":
-                visible_at = self.notifications.visible_at_after_quiet_hours(
-                    due_at,
-                    automation.timezone,
-                    automation.quiet_hours,
-                )
-                self.notifications.enqueue_pending(
-                    db,
-                    owner=owner,
-                    workspace_id=automation.workspace_id,
-                    automation_id=automation_id,
-                    occurrence_id=occurrence.id,
-                    kind="automation_started",
-                    title=(
-                        "Goal-driven coworker started"
-                        if run_profile == "proactive"
-                        else "Scheduled work started"
-                    ),
-                    message=(
-                        "Your coworker started one bounded goal-driven run from the reviewed schedule."
-                        if run_profile == "proactive"
-                        else "Your personal agent started the scheduled bounded run."
-                    ),
-                    visible_at=visible_at,
-                    expires_at=visible_at + timedelta(days=30),
-                )
-            return {"occurrence_id": occurrence.id, "run_id": run["id"], "state": "accepted", "replayed": False}
+        return self._read_admission(owner, automation_id, previous.id, run["id"], created, finalize)
 
     def notify_run_completed(self, run_id: str) -> None:
-        """Create one privacy-safe completion notice for a scheduled briefing run."""
+        """Create one privacy-safe completion notice for an admitted automation run."""
         with self.sessions.begin() as db:
+            # Resolve the identity without locking the occurrence first. All
+            # admission/link/notice paths use Automation -> Occurrence -> Run.
+            identity = db.execute(select(
+                AutomationOccurrence.id, AutomationOccurrence.automation_id, AutomationOccurrence.owner_id,
+            ).where(AutomationOccurrence.run_id == run_id)
+                .order_by(AutomationOccurrence.created_at.desc()).limit(1)).first()
+            if identity is None:
+                return
+            occurrence_id, automation_id, owner = identity
+            automation = db.scalar(select(Automation).where(
+                Automation.id == automation_id, Automation.owner_id == owner,
+            ).with_for_update())
+            if automation is None:
+                return
             occurrence = db.scalar(select(AutomationOccurrence).where(
+                AutomationOccurrence.id == occurrence_id,
                 AutomationOccurrence.run_id == run_id,
-            ).order_by(AutomationOccurrence.created_at.desc()).limit(1))
-            if occurrence is None:
-                return
-            automation = db.get(Automation, occurrence.automation_id)
-            run = db.get(AgentRun, run_id)
-            if (
-                automation is None
-                or run is None
-                or automation.run_profile not in {"briefing", "meeting", "email", "deadline", "proactive"}
-                or run.state != "completed"
-            ):
-                return
+            ).with_for_update())
+            if occurrence is not None:
+                self._enqueue_completion_if_completed(db, automation, occurrence)
+
+    def _enqueue_completion_if_completed(
+        self, db: Session, automation: Automation, occurrence: AutomationOccurrence,
+    ) -> None:
+        # New runs are linked atomically with dispatch. For exact historical
+        # replays, hold the occurrence and run locks so a completing worker
+        # either sees the committed link or leaves completion for this replay.
+        run_id = occurrence.run_id
+        if run_id is None:
+            return
+        run = db.scalar(select(AgentRun).where(
+            AgentRun.id == run_id, AgentRun.owner_id == occurrence.owner_id,
+        ).with_for_update())
+        if (
+            run is None
+            or automation.owner_id != occurrence.owner_id
+            or run.state != "completed"
+        ):
+            return
+        # The completion identity follows the profile admitted for this
+        # occurrence, not a later review for a future schedule revision.
+        revision = db.get(AutomationRevision, (automation.id, occurrence.automation_revision))
+        if revision is not None and revision.owner_id != occurrence.owner_id:
+            return
+        profile = revision.snapshot.get("run_profile") if revision is not None else None
+        if profile is None and automation.revision == occurrence.automation_revision:
+            # Compatibility for legacy snapshots without the profile field.
             profile = automation.run_profile
-            notice_id = str(uuid5(
-                NAMESPACE_URL,
-                f"shuddho:{profile}-complete:{occurrence.id}:{run_id}",
-            ))
-            visible_at = self.notifications.visible_at_after_quiet_hours(
-                utcnow(), automation.timezone, automation.quiet_hours,
-            )
-            self.notifications.enqueue_pending(
-                db,
-                owner=automation.owner_id,
-                workspace_id=automation.workspace_id,
-                automation_id=automation.id,
-                # Briefings intentionally have exactly one notice per occurrence;
-                # other profiles retain their existing start/finish notices.
-                occurrence_id=occurrence.id if profile == "briefing" else None,
-                kind="automation_completed",
-                title=(
-                    "Meeting preparation ready"
-                    if profile == "meeting"
-                    else "Email review ready"
-                    if profile == "email"
-                    else "Deadline recovery plan ready"
-                    if profile == "deadline"
-                    else "Goal-driven coworker update ready"
-                    if profile == "proactive"
-                    else "Briefing ready"
-                ),
-                message=(
-                    "Your private meeting preparation is ready to review in Shuddho."
-                    if profile == "meeting"
-                    else "Your private email review and any draft are ready to review in Shuddho. Nothing was sent."
-                    if profile == "email"
-                    else "Your private deadline recovery plan is ready to review in Shuddho."
-                    if profile == "deadline"
-                    else "Your bounded goal-driven coworker result is ready to review in Shuddho."
-                    if profile == "proactive"
-                    else "Your private daily/weekly briefing is ready to review in Shuddho."
-                ),
-                visible_at=visible_at,
-                expires_at=visible_at + timedelta(days=7),
-                notification_id=notice_id,
-            )
+        if profile not in {"briefing", "meeting", "email", "deadline", "proactive"}:
+            return
+        notice_id = str(uuid5(
+            NAMESPACE_URL,
+            f"shuddho:{profile}-complete:{occurrence.id}:{run_id}",
+        ))
+        visible_at = self.notifications.visible_at_after_quiet_hours(
+            utcnow(), automation.timezone, automation.quiet_hours,
+        )
+        self.notifications.enqueue_pending(
+            db,
+            owner=automation.owner_id,
+            workspace_id=automation.workspace_id,
+            automation_id=automation.id,
+            # Briefings intentionally have exactly one notice per occurrence;
+            # other profiles retain their existing start/finish notices.
+            occurrence_id=occurrence.id if profile == "briefing" else None,
+            kind="automation_completed",
+            title=(
+                "Meeting preparation ready"
+                if profile == "meeting"
+                else "Email review ready"
+                if profile == "email"
+                else "Deadline recovery plan ready"
+                if profile == "deadline"
+                else "Goal-driven coworker update ready"
+                if profile == "proactive"
+                else "Briefing ready"
+            ),
+            message=(
+                "Your private meeting preparation is ready to review in Shuddho."
+                if profile == "meeting"
+                else "Your private email review and any draft are ready to review in Shuddho. Nothing was sent."
+                if profile == "email"
+                else "Your private deadline recovery plan is ready to review in Shuddho."
+                if profile == "deadline"
+                else "Your bounded goal-driven coworker result is ready to review in Shuddho."
+                if profile == "proactive"
+                else "Your private daily/weekly briefing is ready to review in Shuddho."
+            ),
+            visible_at=visible_at,
+            expires_at=visible_at + timedelta(days=7),
+            notification_id=notice_id,
+        )
 
     @staticmethod
     def _notification_visible_at(
@@ -2565,25 +2576,31 @@ class AutomationRepository:
         """
         with self.sessions.begin() as db:
             now = utcnow()
-            rows = db.scalars(select(AutomationOccurrence).where(
-                or_(
-                    AutomationOccurrence.state == "buffered",
-                    and_(
-                        AutomationOccurrence.state == "accepting",
-                        AutomationOccurrence.updated_at < now - timedelta(seconds=30),
-                    ),
+            reclaimable = or_(
+                AutomationOccurrence.state == "buffered",
+                and_(
+                    AutomationOccurrence.state == "accepting",
+                    AutomationOccurrence.updated_at < now - timedelta(seconds=30),
                 ),
-            ).order_by(AutomationOccurrence.due_at).limit(limit).with_for_update(skip_locked=True)).all()
+            )
+            candidates = db.execute(select(
+                AutomationOccurrence.id, AutomationOccurrence.automation_id,
+            ).where(reclaimable).order_by(AutomationOccurrence.due_at).limit(limit)).all()
             result = []
-            for occurrence in rows:
-                active = db.scalar(select(AgentRun.id).join(
-                    AutomationOccurrence, AutomationOccurrence.run_id == AgentRun.id,
-                ).where(
-                    AutomationOccurrence.automation_id == occurrence.automation_id,
-                    AutomationOccurrence.id != occurrence.id,
-                    AgentRun.state.not_in({"completed", "failed", "cancelled"}),
-                ).limit(1))
-                if active is not None:
+            for occurrence_id, automation_id in candidates:
+                # Serialize a buffer promotion with direct admissions using
+                # their Automation -> Occurrence lock order. Recheck the
+                # eligibility predicate after acquiring both locks.
+                if db.scalar(select(Automation.id).where(
+                    Automation.id == automation_id,
+                ).with_for_update(skip_locked=True)) is None:
+                    continue
+                occurrence = db.scalar(select(AutomationOccurrence).where(
+                    AutomationOccurrence.id == occurrence_id, reclaimable,
+                ).with_for_update(skip_locked=True))
+                if occurrence is None or self._occurrence_overlap(
+                    db, automation_id, occurrence, recovering=occurrence.state == "accepting",
+                ):
                     continue
                 occurrence.state = "accepting"; occurrence.reason = None; occurrence.updated_at = now
                 result.append({

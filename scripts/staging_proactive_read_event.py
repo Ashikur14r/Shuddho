@@ -8,6 +8,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
+from uuid import NAMESPACE_URL, uuid5
 
 import httpx
 
@@ -420,20 +421,43 @@ def transition_evidence(state: dict, current: dict) -> dict:
         )
     if run_id in set(before.get("run_ids") or []):
         raise ProactiveReadProbeFailure("New occurrence reused a pre-probe Agent run unexpectedly.")
+    if ids(current["runs"]).count(run_id) != 1:
+        raise ProactiveReadProbeFailure("New occurrence did not resolve to exactly one Agent run.")
 
+    occurrence_id = str(occurrence.get("occurrence_id") or "")
+    if not occurrence_id:
+        raise ProactiveReadProbeFailure("New automation occurrence is missing its identity.")
+    # Email and meeting start notices own the unique occurrence_id binding.
+    # Their completion notice has no occurrence_id: the deterministic identity
+    # from notify_run_completed binds it to the same profile, occurrence and run.
+    profile = "email" if state["capability"] == "email_read" else "meeting"
+    completion_id = str(uuid5(
+        NAMESPACE_URL, f"shuddho:{profile}-complete:{occurrence_id}:{run_id}",
+    ))
     new_notifications = [
         item
         for item in current["notifications"]
         if str(item.get("id") or "") not in set(before.get("notification_ids") or [])
         and str(item.get("automation_id") or "") == state["automation_id"]
-        and str(item.get("occurrence_id") or "") == str(occurrence.get("occurrence_id") or "")
+    ]
+    started = [
+        item for item in new_notifications
+        if item.get("kind") == "automation_started" and item.get("occurrence_id") == occurrence_id
     ]
     completion = [
-        item for item in new_notifications if item.get("kind") == "automation_completed"
+        item for item in new_notifications
+        if item.get("kind") == "automation_completed"
+        and item.get("id") == completion_id
+        and "occurrence_id" in item and item["occurrence_id"] is None
     ]
-    if len(completion) != 1:
+    if (
+        len(new_notifications) != 2 or len(started) != 1 or len(completion) != 1
+        or not isinstance(started[0].get("id"), str)
+        or not started[0]["id"].strip()
+        or started[0]["id"] == completion_id
+    ):
         raise ProactiveReadProbeFailure(
-            f"Expected exactly one new delivered automation_completed notice; found {len(completion)}."
+            "Expected exactly one occurrence-bound start notice and one run-bound completion notice."
         )
 
     return {
@@ -445,6 +469,7 @@ def transition_evidence(state: dict, current: dict) -> dict:
         "trigger_snapshot_id": trigger_snapshot_id or None,
         "run_id": run_id,
         "run_state": str(occurrence["run_state"]),
+        "started_notification_id": str(started[0]["id"]),
         "completion_notification_id": str(completion[0]["id"]),
         "new_notification_count": len(new_notifications),
     }
