@@ -620,10 +620,15 @@ class MicrosoftActions:
                 body=email_body(action, attachments),
                 allow_empty=True,
             )
+            timestamp_key = (
+                "accepted_at"
+                if action["kind"] == "negotiation_commitment_email"
+                else "confirmed_at"
+            )
             return {
                 "provider": "microsoft",
                 "status": "accepted_by_microsoft_graph",
-                "confirmed_at": datetime.now(timezone.utc).isoformat(),
+                timestamp_key: datetime.now(timezone.utc).isoformat(),
             }
         if action["kind"] not in {"calendar_create", "calendar_create_with_reminder"}:
             raise ValueError("Unknown action kind")

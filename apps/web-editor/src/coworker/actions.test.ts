@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { CoworkerClient, type ExternalAction } from "./client";
 import { googleAuthorizationURL } from "./googleCallback";
+import { actionReceiptTimestamp } from "./ActionWorkspace";
 import { microsoftAuthorizationURL } from "./microsoftCallback";
 import { linkedInAuthorizationURL } from "./linkedinCallback";
 
@@ -136,4 +137,13 @@ test("LinkedIn redirect must match provider, callback path and returned state", 
       /LinkedIn connection redirect/,
     );
   }
+});
+
+
+test("action receipts show acknowledgements and historical confirmations without invalid dates", () => {
+  const timestamp = "2026-12-21T05:00:00+00:00";
+  assert.equal(actionReceiptTimestamp({ accepted_at: timestamp }), timestamp);
+  assert.equal(actionReceiptTimestamp({ confirmed_at: timestamp }), timestamp);
+  assert.equal(actionReceiptTimestamp({ accepted_at: "invalid" }), null);
+  assert.equal(actionReceiptTimestamp(null), null);
 });

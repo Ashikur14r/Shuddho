@@ -1,6 +1,7 @@
 """TX-05 transaction-to-ExternalAction receipt and reconciliation evidence."""
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from datetime import timedelta
 from uuid import uuid4
@@ -14,6 +15,7 @@ from sqlalchemy import inspect, select
 
 from action_samples import action_request, connected, enable_actions
 from test_coworker import account, container
+from test_microsoft_actions import SEND_URL, connect_microsoft, enable_microsoft_reads
 from test_personal_transactions import payload as commitment_payload
 from test_transaction_terms import terms
 
@@ -70,8 +72,9 @@ def reviewed_transaction(container, owner, key="tx05-reviewed", *, expires_minut
     return confirmed
 
 
-def bound_action(container, owner, confirmed, key="tx05-action"):
-    connection = connected(container.actions.repo, owner, "email")
+def bound_action(container, owner, confirmed, key="tx05-action", *, connection=None):
+    if connection is None:
+        connection = connected(container.actions.repo, owner, "email")
     exact_terms = confirmed["review_binding"]
     request = ActionPrepare.model_validate({
         "connection_id": connection["id"],
@@ -285,6 +288,52 @@ def test_local_sync_projects_action_state_and_dedupes_receipt_evidence(container
         if item["event_type"] == "transaction_execution_observed"
     ]
     assert len(observed) == 4
+
+
+@pytest.mark.parametrize("lose_reply", [False, True], ids=["accepted", "lost-reply"])
+def test_microsoft_commitment_without_provider_identity_stays_unknown(container, lose_reply):
+    simulated = enable_microsoft_reads(container)
+    settings = replace(
+        container.settings,
+        personal_transactions_enabled=True,
+        transaction_operations=frozenset({"microsoft:negotiation_commitment_email"}),
+    )
+    settings.validate()
+    container.settings = settings
+    container.actions.repo.settings = settings
+    container.transactions.settings = settings
+
+    owner = account(container, "tx05-microsoft-commitment")
+    connection = asyncio.run(connect_microsoft(container, owner))
+    reviewed = reviewed_transaction(container, owner, "tx05-ms-reviewed")
+    action, _ = bound_action(container, owner, reviewed, "tx05-ms", connection=connection)
+    container.actions.repo.approve(owner, action["id"], action["preview_hash"])
+    simulated.lose_reply = lose_reply
+    asyncio.run(container.actions.execute(action["id"]))
+    assert len(simulated.sent) == 1
+    result = container.actions.repo.get(owner, action["id"])
+    assert result["state"] == "outcome_unknown"
+    if lose_reply:
+        assert result["receipt"] is None
+    else:
+        assert result["receipt"]["status"] == "accepted_by_microsoft_graph"
+        assert "accepted_at" in result["receipt"]
+        assert "confirmed_at" not in result["receipt"]
+
+    transaction_id = reviewed["review_binding"]["transaction_id"]
+    projected = container.transactions.sync_external_action(owner, transaction_id)
+    assert projected["transaction"]["state"] == "outcome_unknown"
+    assert projected["evidence"]["action_state"] == "outcome_unknown"
+    assert projected["evidence"]["receipt"] == result["receipt"]
+
+    simulated.lose_reply = False
+    asyncio.run(container.actions.execute(action["id"]))
+    replay = container.transactions.sync_external_action(owner, transaction_id)
+    assert replay["evidence"]["evidence_sha256"] == projected["evidence"]["evidence_sha256"]
+    assert sum(
+        request.method == "POST" and str(request.url) == SEND_URL
+        for request in simulated.requests
+    ) == 1
 
 
 def test_tx05_confirmed_receipt_is_final_on_sync_replay(container):
