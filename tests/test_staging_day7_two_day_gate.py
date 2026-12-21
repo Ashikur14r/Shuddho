@@ -386,7 +386,8 @@ def test_day7_preflight_does_not_invent_post_pause_observation_offset():
 @pytest.mark.parametrize("unexpected", [
     None, "occurrence", "run", "notification",
     "tampered_occurrence", "tampered_run_binding", "tampered_notice_binding",
-    "tampered_due", "tampered_pins", "tampered_time", "tampered_updated_at",
+    "tampered_due", "tampered_pins", "tampered_time", "tampered_updated_at", "tampered_artifact",
+    "missing_artifact_readback",
     "occupied_during_readback", "destination_link_denied", "destination_sync_denied",
     "destination_claimed_during_probe",
     "policy_timezone", "policy_schedule", "policy_run_profile",
@@ -404,6 +405,16 @@ def test_pause_two_day_verifies_evidence_before_mutating_staging(monkeypatch, tm
     from scripts import staging_pa10_scheduled_profile as probe
 
     first, second, _ = valid_pair()
+    if unexpected != "missing_artifact_readback":
+        for receipt, prefix, digest in ((first, "first", "e"), (second, "second", "f")):
+            receipt["artifact_readback"] = {
+                "task_id": prefix + "-task",
+                "artifacts": {
+                    name: {"id": prefix + "-" + str(index), "sha256": digest * 64, "byte_size": 2}
+                    for index, name in enumerate(sorted(probe.DAILY_ARTIFACT_NAMES))
+                },
+            }
+        second["prior_run_artifact_readback"] = deepcopy(first["artifact_readback"])
     live_first, live_second = deepcopy(first), deepcopy(second)
     # These mutations remain valid to the offline two-day shape validator:
     # only independent, owner-scoped API readback can disprove them.
@@ -429,6 +440,8 @@ def test_pause_two_day_verifies_evidence_before_mutating_staging(monkeypatch, tm
     elif unexpected == "tampered_pins":
         second["input_version_ids"] = ["fabricated-version"]
         second["authorized_source_edit"]["current_version_id"] = "fabricated-version"
+    elif unexpected == "tampered_artifact":
+        second["artifact_readback"]["artifacts"]["daily-plan.txt"]["sha256"] = "0" * 64
     first_path, second_path, state_path = (tmp_path / p for p in ("first.json", "second.json", "state.json"))
     first_path.write_text(json.dumps(first))
     second_path.write_text(json.dumps(second))
@@ -474,6 +487,14 @@ def test_pause_two_day_verifies_evidence_before_mutating_staging(monkeypatch, tm
     monkeypatch.setenv("SHUDDHO_STAGING_TOKEN_A", "test-fake-token")
     monkeypatch.setattr(probe, "utcnow_iso", lambda: "2026-11-13T02:10:00+00:00")
     monkeypatch.setattr(probe, "release_identity", lambda *_args, **_kwargs: deepcopy(RELEASE))
+    artifact_reads = []
+
+    def read_artifacts(_client, _token, run, _language):
+        artifact_reads.append(run["id"])
+        receipt = next(item for item in (live_first, live_second) if item["run_id"] == run["id"])
+        return deepcopy(receipt["artifact_readback"])
+
+    monkeypatch.setattr(probe, "read_daily_artifact_receipt", read_artifacts)
     live_history = [
         {
             "occurrence_id": item["occurrence_id"], "run_id": item["run_id"],
@@ -586,6 +607,14 @@ def test_pause_two_day_verifies_evidence_before_mutating_staging(monkeypatch, tm
         return client
 
     monkeypatch.setattr(probe.httpx, "Client", staging_client)
+    if unexpected == "missing_artifact_readback":
+        # Two structurally valid legacy receipts cannot authorize a new
+        # mutating pause without proving the earlier private output survived.
+        with pytest.raises(probe.ScheduledProfileProbeFailure, match="artifact readback"):
+            probe.pause_two_day(args)
+        assert client.posts == []
+        assert not args.output.exists()
+        return
     if unexpected in {"destination_link_denied", "destination_sync_denied"}:
         def deny_publication(*_args, **_kwargs):
             raise PermissionError("synthetic publication failure")
@@ -658,6 +687,7 @@ def test_pause_two_day_verifies_evidence_before_mutating_staging(monkeypatch, tm
     result = probe.pause_two_day(args)
     assert result["paused_revision"] == 2
     assert result["temporal_schedule_id"] == SCHEDULE_ID
+    assert artifact_reads == ["run-12", "run-13"]
     assert client.posts == [(
         "/api/v1/automations/automation-1/pause", {"expected_revision": 1},
     )]
