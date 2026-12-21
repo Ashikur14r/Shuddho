@@ -22,7 +22,7 @@ from .models import (
     AutomationScheduleOutbox, ConnectorCursor, ConnectorEvent, ConnectorReadGrant, ConnectorSnapshot,
     ConnectorSubscription, Notification, PersonalGoal, PersonalGoalRevision, Workspace, utcnow,
 )
-from .project_scope import validate_project_document_scope
+from .project_scope import briefing_subscription_is_current, validate_project_document_scope
 from .repository import aware, iso, not_found
 
 
@@ -189,12 +189,7 @@ class AutomationRepository:
                     "A selected connected read authorization is no longer active for Agent context.",
                     409,
                 )
-            subscription = db.scalar(select(ConnectorSubscription.id).where(
-                ConnectorSubscription.owner_id == owner,
-                ConnectorSubscription.grant_id == grant_id,
-                ConnectorSubscription.state.in_(["pending", "active", "renewing"]),
-            ).limit(1))
-            if subscription is None:
+            if not briefing_subscription_is_current(db, owner, grant_id, grant.connection_id):
                 raise CoworkerError(
                     "briefing_source_subscription_unavailable",
                     "Activate event synchronization for each connected briefing source first.",

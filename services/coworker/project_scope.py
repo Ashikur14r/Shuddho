@@ -5,7 +5,7 @@ from sqlalchemy import select
 
 from .errors import CoworkerError
 from .models import (
-    Account, AgentRun, AutomationRevision, Document, DocumentVersion,
+    Account, AgentRun, AutomationRevision, ConnectorSubscription, Document, DocumentVersion,
     PersonalGoal, PersonalGoalRevision, Project, ProjectResource, utcnow,
 )
 from .repository import aware, not_found
@@ -108,7 +108,19 @@ def validate_project_document_scope(
 
     return document_ids
 
-def require_admitted_briefing_sources(db, run: AgentRun, *, lock_owner: bool = False) -> None:
+def briefing_subscription_is_current(db, owner: str, grant_id: str, connection_id: str, *, lock: bool = False) -> bool:
+    """A pending, expired or revoked subscription is not current read authority."""
+    query = select(ConnectorSubscription.id).where(
+        ConnectorSubscription.owner_id == owner,
+        ConnectorSubscription.grant_id == grant_id,
+        ConnectorSubscription.connection_id == connection_id,
+        ConnectorSubscription.state.in_({"active", "renewing"}),
+        ConnectorSubscription.expires_at > utcnow(),
+    ).order_by(ConnectorSubscription.generation.desc()).limit(1)
+    return db.scalar(query.with_for_update(nowait=True) if lock else query) is not None
+
+
+def require_admitted_briefing_sources(db, run: AgentRun, settings, *, lock_owner: bool = False) -> None:
     """Recheck a scheduled briefing's original and still-authorized source scope.
 
     Keep admitted version and language pins unchanged when a later goal revision
@@ -149,6 +161,33 @@ def require_admitted_briefing_sources(db, run: AgentRun, *, lock_owner: bool = F
         Account.id == run.owner_id,
     ).with_for_update()) is None:
         raise revoked()
+
+    # A missing optional grant authorizes no connected reads. Match the exact
+    # admitted scope and use the deterministic gateway, not a cached excerpt
+    # or a later schedule revision, to authorize every new effect.
+    grant_ids = list(run.connector_read_grant_ids or [])
+    if grant_ids != admission.snapshot.get("connector_read_grant_ids", []):
+        raise revoked()
+    if grant_ids:
+        from .permission_gateway import PermissionGateway
+
+        # The gateway's in-session method needs settings and the caller's
+        # transaction only; keep its connection -> grant -> subscription locks
+        # until this read or new effect has settled.
+        gateway = PermissionGateway(None, settings)
+        for grant_id in sorted(grant_ids):
+            try:
+                # Caller may already hold the Account row. Connector workers
+                # can hold a grant/subscription while auditing that account.
+                # Never wait in this reverse lock order; a PostgreSQL lock
+                # conflict rolls back the effect for the existing worker retry.
+                grant = gateway.validate_read_grant_in_session(db, run.owner_id, grant_id, nowait=True)
+            except CoworkerError:
+                raise revoked() from None
+            if not briefing_subscription_is_current(
+                db, run.owner_id, grant_id, grant["connection_id"], lock=True,
+            ):
+                raise revoked()
 
     original = db.scalar(select(PersonalGoalRevision).where(
         PersonalGoalRevision.goal_id == run.goal_id,
