@@ -426,6 +426,7 @@ class PermissionGateway:
         grant_id: str,
         *,
         audience: str = CONNECTOR_READ_AUDIENCE,
+        nowait: bool = False,
     ) -> dict:
         """Validate read authority inside the caller's transaction.
 
@@ -456,12 +457,12 @@ class PermissionGateway:
         connection = db.scalar(select(Connection).where(
             Connection.id == snapshot.connection_id,
             Connection.owner_id == owner_id,
-        ).with_for_update())
+        ).with_for_update(nowait=nowait).execution_options(populate_existing=True))
         grant = db.scalar(select(ConnectorReadGrant).where(
             ConnectorReadGrant.id == grant_id,
             ConnectorReadGrant.owner_id == owner_id,
             ConnectorReadGrant.connection_id == snapshot.connection_id,
-        ).with_for_update())
+        ).with_for_update(nowait=nowait).execution_options(populate_existing=True))
         if connection is None or grant is None:
             raise not_found()
         if not connection.active or grant.state != "active":

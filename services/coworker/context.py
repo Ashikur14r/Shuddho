@@ -114,7 +114,7 @@ class ContextService:
             if run is None:
                 raise not_found()
             require_admitted_conversation_run_sources(db, run)
-            require_admitted_briefing_sources(db, run)
+            require_admitted_briefing_sources(db, run, self.settings)
             sources: list[dict] = []
             for index, version_id in enumerate(list(run.input_versions or []), start=1):
                 source_id = f"ctx-{index}"
