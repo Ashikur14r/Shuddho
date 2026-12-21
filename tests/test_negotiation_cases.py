@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 
+import httpx
 import pytest
 
 pytest.importorskip("sqlalchemy")
@@ -11,6 +12,7 @@ pytest.importorskip("temporalio")
 
 from action_samples import connected, enable_actions
 from test_coworker import account, container
+from transaction_process_harness import LoopbackGoogleTransport, counted_google
 
 from services.coworker.action_schemas import ActionPrepare
 from services.coworker.errors import CoworkerError
@@ -435,6 +437,55 @@ def generate_proposal(container, owner, case, key, kind="counteroffer"):
     )
     assert created is True
     return proposal
+
+
+@pytest.mark.parametrize(
+    ("fault", "code"),
+    [(429, "proposal_model_unavailable"), (500, "proposal_model_unavailable"),
+     ("timeout", "proposal_model_timeout")],
+)
+def test_failed_negotiation_model_never_admits_or_dispatches_action(
+    container, counted_google, fault, code, record_property,
+):
+    from sqlalchemy import select
+    from services.coworker.models import ExternalAction
+    from services.coworker.negotiation_model import NegotiationProposalModel
+
+    enable_proposal_promotion(container)
+    container.actions.provider.transport = LoopbackGoogleTransport(counted_google.origin)
+    owner = account(container, "proposal-provider-fault")
+    case, _ = create_case(container, owner, "proposal-fault-case")
+    attempts = 0
+
+    def fail_model(request):
+        nonlocal attempts
+        attempts += 1
+        if fault == "timeout":
+            raise httpx.ReadTimeout("controlled model disconnect", request=request)
+        return httpx.Response(fault, json={"error": "controlled model failure"})
+
+    container.negotiation_proposals.model = NegotiationProposalModel(
+        container.settings, httpx.MockTransport(fail_model),
+    )
+    with pytest.raises(CoworkerError) as error:
+        asyncio.run(container.negotiation_proposals.generate(
+            owner, case["id"],
+            NegotiationProposalRequest(expected_revision=case["revision"], kind="counteroffer", output_language="bn"),
+            "proposal-failure",
+        ))
+    assert error.value.code == code
+    assert error.value.status_code == (504 if fault == "timeout" else 503)
+    assert attempts == 1
+    with container.repository.sessions() as db:
+        assert db.scalars(select(NegotiationProposal.id)).all() == []
+        assert db.scalars(select(ExternalAction.id)).all() == []
+    assert counted_google.counts() == (0, 0, [])
+    record_property("evidence_level", "local_synthetic_negotiation_proposal")
+    record_property("model_fault", fault)
+    record_property("model_attempts", attempts)
+    dispatches, mutations, _ = counted_google.counts()
+    record_property("provider_dispatch_count", dispatches)
+    record_property("provider_mutation_count", mutations)
 
 
 def test_model_proposal_is_inert_idempotent_and_hash_reviewed(container):
