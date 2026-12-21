@@ -1091,11 +1091,19 @@ def pause_two_day(args: argparse.Namespace) -> dict:
         evidence["schedule_applied_revision"] = revision + 1
         evidence["schedule_applied_enabled"] = False
         try:
-            verify_two_day(first, second, evidence, require_paused_opportunity=False)
+            preflight = verify_two_day(first, second, evidence, require_paused_opportunity=False)
         except GateFailure as error:
             raise ScheduledProfileProbeFailure(
                 f"Two-day evidence rejected before pause: {error}"
             ) from None
+        # Legacy v4 receipts remain readable for historical reconciliation,
+        # but they cannot authorize a new mutation without proving original
+        # private output identity and bytes. In particular, stripping every
+        # artifact field must not bypass the live artifact readback below.
+        if not preflight["artifact_readback_verified"]:
+            raise ScheduledProfileProbeFailure(
+                "Two-day pause requires both original private artifact readbacks."
+            )
         require_live_daily_receipts(client, token, current, first, second)
         evidence["paused_at"] = utcnow_iso()
         try:
