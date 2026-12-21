@@ -2921,3 +2921,56 @@ def test_schedule_run_and_start_notice_commit_together_before_ack(repository, mo
         current = schedules.get(user, automation["id"])
         cancelled = schedules.cancel(user, automation["id"], current["revision"])
         schedules.reconciliation_applied(automation["id"], cancelled["revision"], enabled=False)
+
+
+@pytest.mark.parametrize("revoked", ["grant", "connection", "busy_grant", "busy_connection"])
+def test_connected_read_lock_refreshes_preloaded_identity_after_revocation(repository, revoked):
+    """A committed revocation must defeat an earlier ORM identity-map read."""
+    owner_id = owner(repository)
+    settings = replace(repository.settings, connector_reads_enabled=True)
+    permissions = PermissionGateway(repository.sessions, settings)
+    spec = connector_read_capability("google", "calendar_read")
+    connection_id, grant_id = str(uuid4()), str(uuid4())
+    with repository.sessions.begin() as db:
+        db.add(Connection(
+            id=connection_id, owner_id=owner_id, provider="google", capability="calendar_read",
+            subject="synthetic-postgres-calendar", email="calendar@example.test",
+            scopes=list(spec.required_scopes), token_ciphertext="synthetic-sealed-credential", active=True,
+        ))
+        db.flush()
+        db.add(ConnectorReadGrant(
+            id=grant_id, owner_id=owner_id, connection_id=connection_id,
+            idempotency_key="reuse-test-" + grant_id, fingerprint="a" * 64,
+            provider="google", capability="calendar_read", operation=spec.operation,
+            contract_version=spec.version, audience=spec.audience,
+            required_scopes=list(spec.required_scopes), purpose="agent_context", destination="planner_context",
+            state="active", expires_at=utcnow() + timedelta(hours=1),
+        ))
+    if revoked.startswith("busy_"):
+        from sqlalchemy.exc import OperationalError
+
+        with repository.sessions.begin() as holder:
+            model, key = (ConnectorReadGrant, grant_id) if revoked == "busy_grant" else (Connection, connection_id)
+            holder.scalar(select(model).where(model.id == key).with_for_update())
+            with pytest.raises(OperationalError) as busy:
+                with repository.sessions.begin() as contender:
+                    permissions.validate_read_grant_in_session(contender, owner_id, grant_id, nowait=True)
+            assert busy.value.orig.sqlstate == "55P03"
+        # Normal authorization succeeds after the competing transaction exits.
+        with repository.sessions.begin() as retry:
+            assert permissions.validate_read_grant_in_session(retry, owner_id, grant_id, nowait=True)["id"] == grant_id
+        return
+    with repository.sessions.begin() as first:
+        if revoked == "grant":
+            cached = first.get(ConnectorReadGrant, grant_id)
+            with repository.sessions.begin() as second:
+                second.get(ConnectorReadGrant, grant_id).state = "revoked"
+            assert cached.state == "active"
+        else:
+            cached = first.get(Connection, connection_id)
+            with repository.sessions.begin() as second:
+                second.get(Connection, connection_id).active = False
+            assert cached.active
+        with pytest.raises(CoworkerError) as denied:
+            permissions.validate_read_grant_in_session(first, owner_id, grant_id)
+        assert denied.value.code == "connector_read_revoked"

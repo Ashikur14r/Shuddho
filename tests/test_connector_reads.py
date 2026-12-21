@@ -2363,3 +2363,27 @@ def test_gmail_bootstrap_scope_reconciliation_does_not_override_newer_snapshot(c
         {"cursor": "104", "changes": [], "complete_inbox": True},
         expected_generation=state["generation"])
     assert service.repo.snapshots(owner, grant["id"])[0]["provider_version"] == "105"
+
+
+@pytest.mark.parametrize("revoked", ["grant", "connection"])
+def test_read_grant_lock_refreshes_stale_session_identity(container, revoked):
+    """The locking SELECT must not authorize a stale ORM identity-map value."""
+    enable_reads(container)
+    owner = account(container)
+    connection = connect_read(container, owner)
+    grant = create_grant(container, owner, connection)
+    with container.repository.sessions() as first:
+        if revoked == "grant":
+            cached = first.get(ConnectorReadGrant, grant["id"])
+            container.connector_reads.repo.revoke(owner, grant["id"])
+            assert cached.state == "active"
+        else:
+            cached = first.get(Connection, connection["id"])
+            # An independently committed disconnect may not refresh the
+            # first session's already-loaded connection.
+            with container.repository.sessions.begin() as second:
+                second.get(Connection, connection["id"]).active = False
+            assert cached.active
+        with pytest.raises(CoworkerError) as denied:
+            container.permissions.validate_read_grant_in_session(first, owner, grant["id"])
+        assert denied.value.code == "connector_read_revoked"

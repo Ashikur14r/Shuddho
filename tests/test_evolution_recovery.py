@@ -42,7 +42,7 @@ def _recovery_worker(client, queue, repo, pool, v2):
     return Worker(client, task_queue=queue, workflows=[flow], activity_executor=pool, activities=[observe])
 
 
-def _discard_acknowledgement(address, queue, url, v2):
+def _discard_acknowledgement(address, queue, url, v2, ready):
     class InterruptedIntake(EvolutionIntake):
         def checkpoint(self, *args, **kwargs):
             super().checkpoint(*args, **kwargs)
@@ -52,7 +52,9 @@ def _discard_acknowledgement(address, queue, url, v2):
         client = await Client.connect(address)
         repo = InterruptedIntake(session_factory(url), enabled=True)
         with ThreadPoolExecutor(max_workers=2) as pool:
-            await _recovery_worker(client, queue, repo, pool, v2).run()
+            async with _recovery_worker(client, queue, repo, pool, v2):
+                ready.set()
+                await asyncio.Future()
 
     asyncio.run(run())
 
@@ -75,12 +77,17 @@ def test_checkpoint_survives_process_loss_and_history_replays(sessions, v2):
         # Use a real clock for activity lease expiry after the worker disappears.
         async with await WorkflowEnvironment.start_local() as env:
             queue = "evolution-" + exp["id"]
-            child = multiprocessing.get_context("spawn").Process(
+            context = multiprocessing.get_context("spawn")
+            ready = context.Event()
+            child = context.Process(
                 target=_discard_acknowledgement,
-                args=(env.client.service_client.config.target_host, queue, url, v2),
+                args=(env.client.service_client.config.target_host, queue, url, v2, ready),
             )
             child.start()
             try:
+                # Bound process imports/connection/worker startup separately
+                # from the actual commit-and-crash deadline.
+                assert await asyncio.to_thread(ready.wait, 90), "Development worker did not start"
                 handle = await env.client.start_workflow(flow.run, identity, id=queue, task_queue=queue)
                 await asyncio.to_thread(child.join, 30)
                 assert child.exitcode == 17
