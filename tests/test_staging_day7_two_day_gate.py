@@ -387,7 +387,8 @@ def test_day7_preflight_does_not_invent_post_pause_observation_offset():
     None, "occurrence", "run", "notification",
     "tampered_occurrence", "tampered_run_binding", "tampered_notice_binding",
     "tampered_due", "tampered_pins", "tampered_time", "tampered_updated_at",
-    "occupied_during_readback",
+    "occupied_during_readback", "destination_link_denied", "destination_sync_denied",
+    "destination_claimed_during_probe",
     "policy_timezone", "policy_schedule", "policy_run_profile",
     "policy_output_language", "policy_quiet_hours", "policy_overlap_policy",
     "policy_catchup_window_seconds",
@@ -585,6 +586,34 @@ def test_pause_two_day_verifies_evidence_before_mutating_staging(monkeypatch, tm
         return client
 
     monkeypatch.setattr(probe.httpx, "Client", staging_client)
+    if unexpected in {"destination_link_denied", "destination_sync_denied"}:
+        def deny_publication(*_args, **_kwargs):
+            raise PermissionError("synthetic publication failure")
+
+        monkeypatch.setattr(
+            probe.os, "link" if unexpected == "destination_link_denied" else "fsync", deny_publication,
+        )
+        before = set(tmp_path.iterdir())
+        with pytest.raises(probe.ScheduledProfileProbeFailure, match="private operator evidence"):
+            probe.pause_two_day(args)
+        assert client.posts == []
+        assert set(tmp_path.iterdir()) == before
+        return
+    if unexpected == "destination_claimed_during_probe":
+        native_link = probe.os.link
+
+        def competing_link(source, target):
+            args.output.write_text("competing private receipt", encoding="utf-8")
+            native_link(source, target)
+
+        monkeypatch.setattr(probe.os, "link", competing_link)
+        before = set(tmp_path.iterdir())
+        with pytest.raises(probe.ScheduledProfileProbeFailure, match="overwrite"):
+            probe.pause_two_day(args)
+        assert client.posts == []
+        assert args.output.read_text(encoding="utf-8") == "competing private receipt"
+        assert set(tmp_path.iterdir()) == before | {args.output}
+        return
     if unexpected and unexpected.startswith("tampered_"):
         with pytest.raises(probe.ScheduledProfileProbeFailure, match="readback"):
             probe.pause_two_day(args)
@@ -633,6 +662,7 @@ def test_pause_two_day_verifies_evidence_before_mutating_staging(monkeypatch, tm
         "/api/v1/automations/automation-1/pause", {"expected_revision": 1},
     )]
     assert json.loads(args.output.read_text())["status"] == "paused"
+    assert set(tmp_path.iterdir()) == {first_path, second_path, state_path, args.output}
 
     for field, value, error in (
         ("input_version_ids", ["v1"], "rejected before pause"),

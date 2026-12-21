@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -157,6 +158,32 @@ def write_private_evidence(path: Path, evidence: dict) -> None:
         raise ScheduledProfileProbeFailure(
             f"Could not commit private operator evidence: {type(error).__name__}."
         ) from None
+
+
+def require_publishable_evidence_path(path: Path) -> None:
+    """Exercise private publication before a pause, without claiming its receipt."""
+    require_fresh_evidence_path(path)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        # Restrict the probe to a fresh private directory on the same filesystem.
+        # Reuse the receipt writer (exclusive link plus file/directory sync),
+        # including its failure sanitization and cleanup of partial writes.
+        with tempfile.TemporaryDirectory(prefix=".pa10-preflight-", dir=path.parent) as directory:
+            write_private_evidence(Path(directory) / "probe.json", {"preflight": True})
+        if os.name == "posix":
+            # The actual receipt writer must sync the output parent too.
+            descriptor = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+    except OSError as error:
+        raise ScheduledProfileProbeFailure(
+            f"Could not preflight private operator evidence destination: {type(error).__name__}."
+        ) from None
+    # A competing writer may have claimed the receipt while probing. The
+    # final write still refuses replacement: filesystem and POST are not atomic.
+    require_fresh_evidence_path(path)
 
 
 def auth(token: str) -> dict[str, str]:
@@ -1070,14 +1097,14 @@ def pause_two_day(args: argparse.Namespace) -> dict:
                 f"Two-day evidence rejected before pause: {error}"
             ) from None
         require_live_daily_receipts(client, token, current, first, second)
-        # Private evidence may have been published by another operator during
-        # authenticated readback; check again immediately before mutation.
-        require_fresh_evidence_path(args.output)
         evidence["paused_at"] = utcnow_iso()
         try:
             verify_two_day(first, second, evidence, require_paused_opportunity=False)
         except GateFailure as error:
             raise ScheduledProfileProbeFailure(f"Two-day evidence rejected before pause: {error}") from None
+        # Verify the destination supports private, exclusive publication,
+        # including a final collision check immediately before the POST.
+        require_publishable_evidence_path(args.output)
         paused = json_object(
             client.post(
                 f'/api/v1/automations/{state["automation_id"]}/pause',
