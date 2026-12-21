@@ -11,6 +11,10 @@ from pathlib import Path
 
 import httpx
 
+from services.coworker.opentable_actions import (
+    reservation_receipt_matches_approved_preview,
+)
+
 
 class RestaurantReservationProbeError(RuntimeError):
     pass
@@ -185,15 +189,30 @@ def wait_action(
     )
 
 
-def receipt_evidence(value: dict) -> str:
+def receipt_evidence(value: dict, *, prepared: dict) -> str:
+    preview = prepared.get("preview")
+    payload = preview.get("payload") if isinstance(preview, dict) else None
+    action_id = prepared.get("id")
+    preview_hash = prepared.get("preview_hash")
     receipt = value.get("receipt")
     if (
         value.get("state") != "succeeded"
+        or not isinstance(action_id, str)
+        or not action_id
+        or value.get("id") != action_id
+        or not isinstance(preview_hash, str)
+        or not preview_hash
+        or value.get("preview_hash") != preview_hash
+        or value.get("preview") != preview
+        or not isinstance(payload, dict)
+        or payload.get("no_payment_required") is not True
         or not isinstance(receipt, dict)
         or receipt.get("provider") != "opentable"
         or receipt.get("status") != "reservation_confirmed"
         or receipt.get("payment_required") is not False
-        or not receipt.get("confirmation_number")
+        or type(receipt.get("confirmation_number")) is not int
+        or receipt["confirmation_number"] < 1
+        or not reservation_receipt_matches_approved_preview(receipt, payload)
     ):
         raise RestaurantReservationProbeError(
             "OpenTable did not return the exact no-payment confirmation receipt."
@@ -324,7 +343,7 @@ def main() -> None:
                 expected=202,
             )
             terminal = wait_action(client, token, action["id"], args.timeout)
-            provider_hash = receipt_evidence(terminal)
+            provider_hash = receipt_evidence(terminal, prepared=action)
 
         evidence = {}
         if args.base_evidence:

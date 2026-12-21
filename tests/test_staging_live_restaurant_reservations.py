@@ -57,18 +57,69 @@ def test_validate_review_surface_enforces_zero_payment():
 
 
 def test_receipt_evidence_requires_provider_confirmation_and_no_payment():
-    value = {
+    prepared, value = approved_booking()
+    digest = live.receipt_evidence(value, prepared=prepared)
+    assert len(digest) == 64
+
+    value["receipt"]["payment_required"] = True
+    with pytest.raises(live.RestaurantReservationProbeError):
+        live.receipt_evidence(value, prepared=prepared)
+
+
+def approved_booking():
+    payload = {
+        "restaurant_id": 42,
+        "restaurant_name": "Synthetic Test Restaurant",
+        "time_zone": "America/New_York",
+        "party_size": 2,
+        "reservation_attribute": "default",
+        "dining_area_id": None,
+        "environment": "sandbox",
+        "date_time": "2026-12-30T18:30:00-05:00",
+        "no_payment_required": True,
+    }
+    prepared = {
+        "id": "11111111-1111-1111-1111-111111111111",
+        "preview_hash": "a" * 64,
+        "preview": {"payload": payload},
+    }
+    completed = {
+        **prepared,
         "state": "succeeded",
         "receipt": {
+            **payload,
+            "date_time": "2026-12-30T18:30:00",
             "provider": "opentable",
             "status": "reservation_confirmed",
             "payment_required": False,
             "confirmation_number": 12345,
         },
     }
-    digest = live.receipt_evidence(value)
-    assert len(digest) == 64
+    return prepared, completed
 
-    value["receipt"]["payment_required"] = True
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("restaurant_id", 43),
+    ("party_size", 3),
+    ("date_time", "2026-12-30T19:30:00"),
+    ("time_zone", "America/Chicago"),
+    ("confirmation_number", True),
+])
+def test_receipt_evidence_requires_exact_reservation_details(field, value):
+    prepared, completed = approved_booking()
+    assert len(live.receipt_evidence(completed, prepared=prepared)) == 64
+    completed["receipt"][field] = value
     with pytest.raises(live.RestaurantReservationProbeError):
-        live.receipt_evidence(value)
+        live.receipt_evidence(completed, prepared=prepared)
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("id", "22222222-2222-2222-2222-222222222222"),
+    ("preview_hash", "b" * 64),
+    ("preview", {"payload": {"no_payment_required": True}}),
+])
+def test_receipt_evidence_requires_the_prepared_action(field, value):
+    prepared, completed = approved_booking()
+    completed[field] = value
+    with pytest.raises(live.RestaurantReservationProbeError):
+        live.receipt_evidence(completed, prepared=prepared)
