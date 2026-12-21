@@ -126,6 +126,11 @@ def test_completed_transaction_requires_single_execution_and_provider_acceptance
         },
     }
     live.validate_completion(completed, prepared)
+    status_only = {**completed, "receipt": {
+        key: value for key, value in completed["receipt"].items() if key != "provider_id"
+    }}
+    with pytest.raises(live.PersonalTransactionsValidationFailure):
+        live.validate_completion(status_only, prepared)
 
     completed["receipt"] = dict(completed["receipt"], status="delivered")
     with pytest.raises(live.PersonalTransactionsValidationFailure):
@@ -139,3 +144,19 @@ def test_wrong_hash_changes_exactly_one_nibble():
     assert changed[1:] == value[1:]
     with pytest.raises(live.PersonalTransactionsValidationFailure):
         live.wrong_hash("too-short")
+
+
+def test_microsoft_probe_stops_before_reading_credentials(monkeypatch, tmp_path):
+    monkeypatch.setenv("SHUDDHO_STAGING_ALLOW_LIVE_PERSONAL_TRANSACTIONS", "true")
+    monkeypatch.setattr(
+        "sys.argv",
+        ["probe", "--provider", "microsoft", "--output", str(tmp_path / "receipt.json")],
+    )
+
+    def no_settings():
+        pytest.fail("The unsupported Microsoft probe must stop before settings or I/O")
+
+    monkeypatch.setattr(live.Settings, "from_env", no_settings)
+    with pytest.raises(SystemExit, match="authoritative message identity"):
+        live.main()
+    assert not (tmp_path / "receipt.json").exists()
