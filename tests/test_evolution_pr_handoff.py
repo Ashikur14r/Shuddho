@@ -71,7 +71,7 @@ def test_changed_candidate_requires_new_review(field, value):
         handoff(replace(c, **{field: value}), r=review(c))
 
 
-@pytest.mark.parametrize("field,value", [("reviewer_id", "proposer"), ("decision", "reject"),
+@pytest.mark.parametrize("field,value", [("reviewer_id", "proposer"), ("reviewer_id", "Proposer"), ("decision", "reject"),
     ("expires_at", NOW), ("expires_at", NOW.replace(tzinfo=None)), ("candidate_sha256", "0" * 64)])
 def test_review_must_be_independent_current_and_exact(field, value):
     c = candidate()
