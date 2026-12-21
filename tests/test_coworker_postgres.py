@@ -2644,10 +2644,17 @@ def test_weekly_completion_serializes_with_occurrence_publication(repository, mo
     create = agent.create
 
     def record_committed_run(*args, **kwargs):
-        run, created = create(*args, **kwargs)
+        # Construct a historical exact replay, before atomic linkage existed.
+        legacy_kwargs = dict(kwargs)
+        legacy_kwargs.pop("automation_occurrence_id")
+        legacy_kwargs.pop("finalize_automation")
+        legacy, created = create(*args, **legacy_kwargs)
+        assert created
+        run, replay_created = create(*args, **kwargs)
+        assert not replay_created and run["id"] == legacy["id"]
         identity["run_id"] = run["id"]
         run_created.set()
-        return run, created
+        return run, replay_created
 
     monkeypatch.setattr(agent, "create", record_committed_run)
 
@@ -2848,3 +2855,69 @@ def test_conversation_control_does_not_deadlock_worker_with_owner_fk_lock(reposi
     else:
         assert result["state"] == "cancelled"
         assert control_call(after["event_sequence"])["state"] == "cancelled"
+
+
+def test_schedule_run_and_start_notice_commit_together_before_ack(repository, monkeypatch):
+    """The dispatch, link and notice are visible together to a second PG session."""
+    from services.coworker.agent_repository import AgentRepository
+    from services.coworker.automation_repository import AutomationRepository
+    from services.coworker.automation_schemas import AutomationCreate
+    from services.coworker.goal_repository import GoalRepository
+    from services.coworker.goal_schemas import GoalCreate
+    from services.coworker.models import AgentOutbox, AgentRun, AutomationOccurrence, Notification, NotificationOutbox
+    from services.coworker.notification_repository import NotificationRepository
+
+    settings = replace(repository.settings, automations_enabled=True,
+                       personal_goals_enabled=True, agent_runtime_enabled=True)
+    agent = AgentRepository(repository.sessions, settings)
+    schedules = AutomationRepository(
+        repository.sessions, settings, agent, NotificationRepository(repository.sessions, settings),
+    )
+    user = owner(repository)
+    goal, _ = GoalRepository(repository.sessions, settings).create(
+        user, GoalCreate(objective="Prepare a private report."), "atomic-goal",
+    )
+    automation, _ = schedules.create(user, AutomationCreate(
+        goal_id=goal["id"], goal_revision=goal["revision"],
+        schedule={"kind": "daily", "hour": 8, "minute": 0, "weekdays": []},
+    ), "atomic-automation")
+    due = utcnow().replace(microsecond=0)
+    create = agent.create
+    identity = {}
+
+    def committed_ack_lost(*args, **kwargs):
+        run, created = create(*args, **kwargs)
+        assert created
+        identity["run"] = run["id"]
+        with repository.sessions() as db:
+            occurrence = db.scalar(select(AutomationOccurrence).where(
+                AutomationOccurrence.automation_id == automation["id"],
+            ))
+            assert occurrence.state == "accepted" and occurrence.run_id == run["id"]
+            identity["occurrence"] = occurrence.id
+            assert db.get(AgentOutbox, run["id"]) is not None
+            notice = db.scalar(select(Notification).where(Notification.occurrence_id == occurrence.id))
+            assert notice is not None and notice.kind == "automation_started"
+            assert db.get(NotificationOutbox, notice.id) is not None
+        raise ConnectionError("synthetic committed acknowledgement loss")
+
+    monkeypatch.setattr(agent, "create", committed_ack_lost)
+    try:
+        with pytest.raises(ConnectionError, match="acknowledgement loss"):
+            schedules.accept_occurrence(automation["id"], automation["revision"], due)
+        paused = schedules.pause(user, automation["id"], automation["revision"])
+        monkeypatch.setattr(agent, "create", create)
+        replay = schedules.accept_occurrence(automation["id"], automation["revision"], due)
+        assert replay["state"] == "accepted" and replay["replayed"]
+        assert replay["run_id"] == identity["run"] and replay["occurrence_id"] == identity["occurrence"]
+        with repository.sessions() as db:
+            assert db.scalar(select(func.count()).select_from(AgentRun).where(AgentRun.owner_id == user)) == 1
+            assert db.scalar(select(func.count()).select_from(Notification).where(Notification.automation_id == automation["id"])) == 1
+    finally:
+        if "run" in identity:
+            agent.delivered(identity["run"])
+            with repository.sessions.begin() as db:
+                db.get(AgentRun, identity["run"]).state = "cancelled"
+        current = schedules.get(user, automation["id"])
+        cancelled = schedules.cancel(user, automation["id"], current["revision"])
+        schedules.reconciliation_applied(automation["id"], cancelled["revision"], enabled=False)

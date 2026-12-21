@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+from collections.abc import Callable
 from contextlib import nullcontext
 from datetime import timedelta, timezone
 from uuid import UUID, uuid4
@@ -754,7 +755,7 @@ class AgentRepository:
     def _validate_automation_admission(
         self, db: Session, owner: str, occurrence_id: str,
         goal_id: str | None, goal_revision: int | None,
-    ) -> None:
+    ) -> tuple[Automation, AutomationOccurrence]:
         automation_id = db.scalar(select(AutomationOccurrence.automation_id).where(
             AutomationOccurrence.id == occurrence_id,
             AutomationOccurrence.owner_id == owner,
@@ -792,6 +793,7 @@ class AgentRepository:
             raise CoworkerError("automation_admission_expired", "The reviewed schedule expired.", 409)
         if not self.settings.automations_enabled:
             raise CoworkerError("automation_admission_kill_switch", "Automations are disabled.", 409)
+        return automation, occurrence
 
     def create(
         self,
@@ -805,7 +807,10 @@ class AgentRepository:
         connector_snapshot_ids: list[str] | None = None,
         derived_goal: bool = False,
         automation_occurrence_id: str | None = None,
+        finalize_automation: Callable[[Session, Automation, AutomationOccurrence, AgentRun], None] | None = None,
     ) -> tuple[dict, bool]:
+        if (automation_occurrence_id is None) != (finalize_automation is None):
+            raise ValueError("Automation admission requires its occurrence and transactional finalizer.")
         if not self.settings.agent_runtime_enabled:
             raise CoworkerError("agent_runtime_unavailable", "Agent runs are not enabled in this workspace yet.", 409)
         if request.memory_namespaces and not self.settings.agent_memory_enabled:
@@ -850,6 +855,10 @@ class AgentRepository:
                 "persistent_goal_id": persistent_goal_id,
                 "persistent_goal_revision": persistent_goal_revision,
             }
+        legacy_fingerprint = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+        if automation_occurrence_id is not None:
+            # Bind new runs to the server-selected occurrence, not merely a key.
+            payload = payload | {"automation_occurrence_id": automation_occurrence_id}
         fingerprint = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
         with self.sessions.begin() as db:
             if db.scalar(select(Account.id).where(Account.id == owner).with_for_update()) is None:
@@ -858,15 +867,18 @@ class AgentRepository:
                 AgentRun.owner_id == owner, AgentRun.idempotency_key == idempotency_key,
             ))
             if previous is not None:
-                if previous.fingerprint != fingerprint:
+                if previous.fingerprint != fingerprint and not (
+                    automation_occurrence_id is not None and previous.fingerprint == legacy_fingerprint
+                ):
                     raise CoworkerError("idempotency_conflict", "This request key belongs to a different agent goal.", 409)
                 return self._dto(db, previous), False
 
+            admission = None
             if automation_occurrence_id is not None:
                 # A new durable dispatch must still be authorized by the same
                 # reviewed automation revision at the run creation boundary.
                 # Existing idempotent rows above never create a new effect.
-                self._validate_automation_admission(
+                admission = self._validate_automation_admission(
                     db, owner, automation_occurrence_id,
                     persistent_goal_id, persistent_goal_revision,
                 )
@@ -1059,6 +1071,11 @@ class AgentRepository:
                     )
             self._event(db, run, "queued", "planning", "Agent run created. Waiting for the bounded planner runtime.")
             self._audit(db, owner, run.id, "agent_run_created")
+            if admission is not None and finalize_automation is not None:
+                # Commit the occurrence link, required notice and dispatch together.
+                # A finalizer error rolls back this entire transaction.
+                automation, occurrence = admission
+                finalize_automation(db, automation, occurrence, run)
             return self._dto(db, run), True
 
     @staticmethod
