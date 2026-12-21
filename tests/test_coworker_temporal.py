@@ -8,10 +8,12 @@ import pytest
 from coworker_worker_helpers import dispatch_tick
 
 pytest.importorskip("temporalio")
+pytest.importorskip("sqlalchemy")
 pytestmark = [pytest.mark.coworker_integration, pytest.mark.skipif(os.getenv("SHUDDHO_TEMPORAL_TESTS") != "true", reason="Set SHUDDHO_TEMPORAL_TESTS=true to run the Temporal test server")]
 
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Worker
+from transaction_process_harness import counted_google
 
 from test_coworker import container, account, new_task, FakeModel, enable_reviewed_pilot
 from test_automations import automation_client, automation_container
@@ -1539,15 +1541,20 @@ def test_object_store_disconnect_retries_export_and_verification_without_false_c
     asyncio.run(scenario())
 
 
-def test_attachment_storage_disconnect_retries_before_dispatch_and_never_resends(container):
+@pytest.mark.parametrize("storage_backend", ["local", "s3-loopback"])
+def test_attachment_storage_disconnect_retries_before_dispatch_and_never_resends(
+    container, request, counted_google, storage_backend, record_property,
+):
     import hashlib
     import threading
 
     from action_samples import connected, enable_actions
     from services.coworker.action_schemas import ActionPrepare
+    from transaction_process_harness import LoopbackAttachmentRead, LoopbackGoogleTransport
 
     async def scenario():
-        provider = enable_actions(container)
+        enable_actions(container)
+        container.actions.provider.transport = LoopbackGoogleTransport(counted_google.origin)
         settings = replace(container.settings, action_attachments_enabled=True)
         settings.validate()
         container.settings = settings
@@ -1568,7 +1575,7 @@ def test_attachment_storage_disconnect_retries_before_dispatch_and_never_resends
         }])
         artifact = container.repository.get_task(owner, task["id"])["artifacts"][0]
         connection = connected(container.actions.repo, owner, "email")
-        request = ActionPrepare.model_validate({
+        action_request = ActionPrepare.model_validate({
             "connection_id": connection["id"],
             "attachment_ids": [artifact["id"]],
             "payload": {
@@ -1580,7 +1587,7 @@ def test_attachment_storage_disconnect_retries_before_dispatch_and_never_resends
                 "body": "Please review the attached Shuddho artifact.",
             },
         })
-        prepared = container.actions.repo.prepare(owner, request, "s3-attachment-recovery")
+        prepared = container.actions.repo.prepare(owner, action_request, "s3-attachment-recovery")
         approved = container.actions.repo.approve(owner, prepared["id"], prepared["preview_hash"])
         delegate = container.storage
 
@@ -1604,8 +1611,12 @@ def test_attachment_storage_disconnect_retries_before_dispatch_and_never_resends
             def __getattr__(self, name):
                 return getattr(self.wrapped, name)
 
-        storage = FaultingReadStore(delegate)
-        container.storage = storage
+        if storage_backend == "s3-loopback":
+            observed = LoopbackAttachmentRead(replace(settings, storage_bucket="synthetic-attachments"), key, body)
+            request.addfinalizer(observed.close)
+            storage = observed.store
+        else:
+            observed = storage = FaultingReadStore(delegate)
         container.actions.storage = storage
 
         async with await WorkflowEnvironment.start_time_skipping() as env:
@@ -1613,22 +1624,32 @@ def test_attachment_storage_disconnect_retries_before_dispatch_and_never_resends
                 await dispatch_tick(container, env.client)
                 handle = env.client.get_workflow_handle("shuddho-action-" + approved["id"])
                 async with env.time_skipping_unlocked():
-                    assert await asyncio.wait_for(
-                        asyncio.to_thread(storage.retry_entered.wait, 20), 30
-                    )
-                    # Storage is read before the durable external-action claim.
-                    assert container.actions.repo.get(owner, approved["id"])["state"] == "queued"
-                    assert provider.sent == []
-                    storage.release.set()
+                    try:
+                        assert await asyncio.wait_for(
+                            asyncio.to_thread(observed.retry_entered.wait, 20), 30
+                        )
+                        # The approved action must not be claimed before reading storage.
+                        assert container.actions.repo.get(owner, approved["id"])["state"] == "queued"
+                        assert counted_google.counts() == (0, 0, [])
+                    finally:
+                        observed.release.set()
                     await asyncio.wait_for(handle.result(), 30)
 
         result = container.actions.repo.get(owner, approved["id"])
         assert result["state"] == "succeeded"
-        assert storage.calls >= 2
-        assert len(provider.sent) == 1
+        assert observed.calls == 2
+        assert counted_google.counts() == (1, 1, [approved["id"]])
         # Replaying an already-confirmed action cannot send the email again.
         await container.actions.execute(approved["id"])
-        assert len(provider.sent) == 1
+        assert counted_google.counts() == (1, 1, [approved["id"]])
+        record_property("evidence_level", "local_synthetic_attachment_action")
+        record_property("storage_backend", storage_backend)
+        record_property("storage_read_count", observed.calls)
+        record_property("pre_recovery_dispatch_count", 0)
+        record_property("pre_recovery_mutation_count", 0)
+        dispatches, mutations, _ = counted_google.counts()
+        record_property("provider_dispatch_count", dispatches)
+        record_property("provider_mutation_count", mutations)
 
     asyncio.run(scenario())
 

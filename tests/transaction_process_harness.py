@@ -18,6 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
 import httpx
+import pytest
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 
@@ -177,6 +178,70 @@ class CountedProvider:
         self.server.server_close()
         self.thread.join(5)
 
+
+
+@pytest.fixture
+def counted_google():
+    provider = CountedProvider()
+    try:
+        yield provider
+    finally:
+        provider.close()
+
+
+class LoopbackAttachmentRead:
+    """Real S3 SDK transport against one synthetic object; first read disconnects."""
+
+    def __init__(self, settings, key, body):
+        import boto3
+        from botocore.config import Config
+        from services.coworker.storage import S3ObjectStore
+
+        self.calls = 0
+        self.retry_entered = threading.Event()
+        self.release = threading.Event()
+        read = self
+        expected_path = f"/{settings.storage_bucket}/{key}"
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_GET(self):
+                if self.path != expected_path:
+                    self.send_error(404)
+                    return
+                read.calls += 1
+                if read.calls == 1:
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                    return
+                read.retry_entered.set()
+                if not read.release.wait(20):
+                    self.send_error(504)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.client = boto3.client(
+            "s3", endpoint_url=f"http://127.0.0.1:{self.server.server_port}",
+            region_name="us-east-1", aws_access_key_id="synthetic-access",
+            aws_secret_access_key="synthetic-secret",
+            config=Config(proxies={}, retries={"total_max_attempts": 1},
+                          connect_timeout=2, read_timeout=25, s3={"addressing_style": "path"}),
+        )
+        self.store = S3ObjectStore(settings, client=self.client)
+        self.thread.start()
+
+    def close(self):
+        self.release.set()
+        self.client.close()
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(5)
 
 def service_for(settings, sessions, origin):
     repo = ActionRepository(sessions, settings)
