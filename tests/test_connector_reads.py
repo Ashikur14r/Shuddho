@@ -863,8 +863,13 @@ def test_connector_event_creates_one_coalesced_inert_review_notice(container):
     assert digest["kind"] == "personal_suggestion_event"
     assert digest["count"] == 1
     assert "Project update" not in json.dumps(digest)
+    assert [item["id"] for item in container.notifications.notifications(owner)] == [notice.id]
     asyncio.run(container.connector_reads.revoke(owner, grant["id"]))
     assert container.notifications.notification_digests(owner) == []
+    assert container.notifications.notifications(owner) == []
+    with pytest.raises(CoworkerError) as legacy_error:
+        container.notifications.mark_read(owner, notice.id)
+    assert legacy_error.value.code == "not_found"
     with pytest.raises(CoworkerError) as error:
         container.notifications.mark_digest_read(owner, digest["id"], [notice.id])
     assert error.value.code == "notification_digest_changed"

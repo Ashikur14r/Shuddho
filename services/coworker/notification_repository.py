@@ -678,24 +678,36 @@ class NotificationRepository:
     def notifications(self, owner: str, after: datetime | None = None) -> list[dict]:
         self._require_inbox_enabled()
         with self.sessions() as db:
+            account = db.get(Account, owner)
+            if account is None:
+                raise not_found()
+            now = utcnow()
             query=select(Notification).where(Notification.owner_id==owner,
-                Notification.state.in_({"delivered","read"}),Notification.expires_at>utcnow())
+                Notification.state.in_({"delivered","read"}),Notification.visible_at<=now,
+                Notification.expires_at>now)
             if after is not None:
                 query=query.where(Notification.created_at>aware(after))
             rows=db.scalars(query.order_by(Notification.created_at.desc()).limit(100)).all()
             return [{"id":row.id,"automation_id":row.automation_id,"occurrence_id":row.occurrence_id,
                      "kind":row.kind,"title":row.title,"message":row.message,"state":row.state,
                      "visible_at":iso(row.visible_at),"read_at":iso(row.read_at) if row.read_at else None,
-                     "created_at":iso(row.created_at)} for row in rows]
+                     "created_at":iso(row.created_at)} for row in rows
+                    if self._inbox_member_allowed(db, row, account, now)]
 
     def mark_read(self, owner: str, notification_id: str) -> dict:
         self._require_inbox_enabled()
         with self.sessions.begin() as db:
+            account = db.scalar(select(Account).where(Account.id == owner).with_for_update())
+            if account is None:
+                raise not_found()
             row=db.scalar(select(Notification).where(Notification.id==notification_id,
                 Notification.owner_id==owner).with_for_update())
-            if row is None:
+            now = utcnow()
+            if row is None or not self._inbox_member_allowed(db, row, account, now):
                 raise not_found()
-            row.state="read"; row.read_at=utcnow()
+            if row.state == "delivered" or row.read_at is None:
+                row.state = "read"
+                row.read_at = now
             return {"id":row.id,"state":row.state,"read_at":iso(row.read_at)}
 
     @staticmethod
@@ -706,7 +718,7 @@ class NotificationRepository:
                 "state": row.state, "visible_at": iso(row.visible_at),
                 "read_at": iso(row.read_at) if row.read_at else None, "created_at": iso(row.created_at)}
 
-    def _digest_member_allowed(self, db, row: Notification, account: Account, now: datetime) -> bool:
+    def _inbox_member_allowed(self, db, row: Notification, account: Account, now: datetime) -> bool:
         if row.kind in GROUPED_KINDS and (row.source_kind != row.kind or not row.source_id):
             return False
         return (row.state in {"delivered", "read"} and aware(row.visible_at) <= now
@@ -727,7 +739,7 @@ class NotificationRepository:
             ).order_by(Notification.visible_at.desc(), Notification.created_at.desc(),
                        Notification.id.desc()).limit(MAX_INBOX_ITEMS)).all()
             items = [self._digest_item(row) for row in rows
-                     if self._digest_member_allowed(db, row, account, now)]
+                     if self._inbox_member_allowed(db, row, account, now)]
             return digest_views(owner, items)
 
     def mark_digest_read(self, owner: str, digest_id: str, notification_ids: list[str]) -> dict:
@@ -742,7 +754,7 @@ class NotificationRepository:
             if len(rows) != len(notification_ids):
                 raise not_found()
             now = utcnow()
-            allowed = all(self._digest_member_allowed(db, row, account, now) for row in rows)
+            allowed = all(self._inbox_member_allowed(db, row, account, now) for row in rows)
             groups = digest_views(owner, [self._digest_item(row) for row in rows]) if allowed else []
             if len(groups) != 1 or groups[0]["id"] != digest_id:
                 raise CoworkerError("notification_digest_changed",
