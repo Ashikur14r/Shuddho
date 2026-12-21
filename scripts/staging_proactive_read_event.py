@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import time
@@ -11,6 +10,17 @@ from urllib.parse import urlparse
 from uuid import NAMESPACE_URL, uuid5
 
 import httpx
+
+if __package__:
+    from .staging_prerequisite_preflight import PreflightFailure, _validate_https_endpoint
+    from .staging_release_evidence import (
+        StagingReleaseEvidenceError, _read_rollout_manifest, write_private_json,
+    )
+else:
+    from staging_prerequisite_preflight import PreflightFailure, _validate_https_endpoint
+    from staging_release_evidence import (
+        StagingReleaseEvidenceError, _read_rollout_manifest, write_private_json,
+    )
 
 
 SCHEMA_VERSION = 1
@@ -47,20 +57,19 @@ def env_secret(name: str) -> str:
 
 
 def require_https_base(value: str) -> str:
-    clean = value.rstrip("/")
-    parsed = urlparse(clean)
-    if (
-        parsed.scheme != "https"
-        or not parsed.netloc
-        or parsed.username
-        or parsed.password
-        or parsed.query
-        or parsed.fragment
-    ):
+    # Use the same credentialed origin checks as the staging preflight.
+    try:
+        _validate_https_endpoint(value, "SHUDDHO_STAGING_API_BASE_URL")
+    except PreflightFailure as error:
+        raise ProactiveReadProbeFailure(
+            "SHUDDHO_STAGING_API_BASE_URL must be a clean HTTPS origin."
+        ) from error
+    parsed = urlparse(value)
+    if parsed.path not in {"", "/"} or "?" in value or "#" in value:
         raise ProactiveReadProbeFailure(
             "SHUDDHO_STAGING_API_BASE_URL must be a clean HTTPS origin."
         )
-    return clean
+    return value[:-1] if value.endswith("/") else value
 
 
 def require_revision(value: object) -> str:
@@ -76,41 +85,48 @@ def require_revision(value: object) -> str:
     return value
 
 
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+def read_evidence(path: Path, label: str) -> tuple[dict, str]:
+    try:
+        value, digest = _read_rollout_manifest(path)
+    except StagingReleaseEvidenceError as error:
+        raise ProactiveReadProbeFailure(f"Could not read {label}: {error}") from None
+    if not isinstance(value, dict):
+        raise ProactiveReadProbeFailure(f"{label} must contain a JSON object.")
+    return value, digest
+
+
+def require_fresh_path(path: Path) -> None:
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        raise ProactiveReadProbeFailure(
+            f"Could not inspect private evidence destination: {type(error).__name__}."
+        ) from None
+    raise ProactiveReadProbeFailure("Refusing to overwrite existing private evidence.")
+
+
+def write_evidence(path: Path, value: dict) -> None:
+    try:
+        write_private_json(path, value)
+    except StagingReleaseEvidenceError as error:
+        raise ProactiveReadProbeFailure(str(error)) from None
 
 
 def rollout_identity(path: Path, provider_policy_path: Path) -> dict:
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as error:
-        raise ProactiveReadProbeFailure(
-            f"Could not read rollout manifest: {type(error).__name__}"
-        ) from None
-    if not isinstance(value, dict):
-        raise ProactiveReadProbeFailure("Rollout manifest must contain a JSON object.")
+    value, rollout_digest = read_evidence(path, "rollout manifest")
     release_id = value.get("release_id")
     if not isinstance(release_id, str) or not release_id.strip():
         raise ProactiveReadProbeFailure("Rollout manifest release_id is required.")
-    try:
-        policy = json.loads(provider_policy_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as error:
-        raise ProactiveReadProbeFailure(
-            f"Could not read provider-policy plan: {type(error).__name__}"
-        ) from None
-    if not isinstance(policy, dict):
-        raise ProactiveReadProbeFailure("Provider-policy plan must contain a JSON object.")
+    _, policy_digest = read_evidence(provider_policy_path, "provider-policy plan")
     deployment_reference = env_secret("SHUDDHO_STAGING_DEPLOYMENT_REFERENCE").strip()
     if not deployment_reference:
         raise ProactiveReadProbeFailure("SHUDDHO_STAGING_DEPLOYMENT_REFERENCE must not be blank.")
     return {
         "release_id": release_id.strip(),
-        "rollout_manifest_sha256": sha256_file(path),
-        "provider_policy_sha256": sha256_file(provider_policy_path),
+        "rollout_manifest_sha256": rollout_digest,
+        "provider_policy_sha256": policy_digest,
         "deployment_reference": deployment_reference,
     }
 
@@ -138,12 +154,15 @@ def runtime_context(
     token: str,
     rollout: dict,
 ) -> dict:
+    expected_revision = require_revision(
+        env_secret("SHUDDHO_STAGING_EXPECTED_SOURCE_REVISION")
+    )
     manifest = json_object(
         client.get("/api/v1/runtime-manifest", headers=auth(token)),
         "runtime manifest",
     )
     expected_environment = env_secret("SHUDDHO_STAGING_EXPECTED_ENVIRONMENT").strip()
-    if expected_environment.lower() in PRODUCTION_NAMES:
+    if not expected_environment or expected_environment.lower() in PRODUCTION_NAMES:
         raise ProactiveReadProbeFailure(
             "SHUDDHO_STAGING_EXPECTED_ENVIRONMENT must identify a non-production environment."
         )
@@ -153,6 +172,10 @@ def runtime_context(
             "Deployed runtime environment does not match SHUDDHO_STAGING_EXPECTED_ENVIRONMENT."
         )
     revision = require_revision(manifest.get("source_revision"))
+    if revision != expected_revision:
+        raise ProactiveReadProbeFailure(
+            "Deployed runtime manifest does not match the approved source revision."
+        )
     capabilities = manifest.get("capabilities")
     if not isinstance(capabilities, dict):
         raise ProactiveReadProbeFailure("Runtime manifest capabilities are missing.")
@@ -167,6 +190,36 @@ def runtime_context(
         "source_revision": revision,
         "environment": environment,
     }
+
+
+def require_active_subscription(subscription: dict, grant: dict) -> None:
+    """Require the owned, unexpired subscription rather than merely its status."""
+    expiry = subscription.get("expires_at")
+    try:
+        valid_expiry = (
+            datetime.fromisoformat(expiry.replace("Z", "+00:00"))
+            if isinstance(expiry, str) else None
+        )
+    except ValueError:
+        valid_expiry = None
+    if (
+        subscription.get("provider") != grant.get("provider")
+        or subscription.get("capability") != grant.get("capability")
+        or subscription.get("grant_id") != grant.get("id")
+        or not grant.get("connection_id")
+        or subscription.get("connection_id") != grant["connection_id"]
+        or not isinstance(subscription.get("id"), str)
+        or not subscription["id"]
+        or type(subscription.get("generation")) is not int
+        or subscription["generation"] < 1
+        or subscription.get("state") not in ALLOWED_SUBSCRIPTION_STATES
+        or valid_expiry is None
+        or valid_expiry.tzinfo is None
+        or valid_expiry <= datetime.now(timezone.utc)
+    ):
+        raise ProactiveReadProbeFailure(
+            "The provider subscription is not a current owned subscription for the selected grant."
+        )
 
 
 def one(items: list[dict], label: str) -> dict:
@@ -278,14 +331,7 @@ def load_owned_state(
     subscription = subscription_response.get("subscription")
     if not isinstance(subscription, dict):
         raise ProactiveReadProbeFailure("The selected grant has no active provider subscription.")
-    if (
-        subscription.get("provider") != provider
-        or subscription.get("capability") != capability
-        or subscription.get("state") not in ALLOWED_SUBSCRIPTION_STATES
-    ):
-        raise ProactiveReadProbeFailure(
-            "The selected provider subscription is not active/renewing for the requested read capability."
-        )
+    require_active_subscription(subscription, grant)
 
     automation_response = json_object(
         client.get("/api/v1/automations", headers=auth(token)),
@@ -472,11 +518,67 @@ def transition_evidence(state: dict, current: dict) -> dict:
         "started_notification_id": str(started[0]["id"]),
         "completion_notification_id": str(completion[0]["id"]),
         "new_notification_count": len(new_notifications),
+        "notification_count_scope": "owner_visible_inbox_at_readback",
+    }
+
+
+def observe_browser_push(
+    client: httpx.Client, token: str, notification_ids: set[str],
+) -> dict:
+    """Report only observed receipt counters; claims are not network send counts."""
+    observation = {
+        "browser_push_observation_complete": False,
+        "browser_push_observed_delivery_count": None,
+        "browser_push_observed_claim_attempt_count": None,
+        "browser_push_observed_provider_accepted_count": None,
+        "browser_push_provider_send_count": None,
+    }
+    config = json_object(
+        client.get("/api/v1/browser-push/config", headers=auth(token)),
+        "browser push config",
+    )
+    if config.get("enabled") is not True:
+        return observation
+    result = json_object(
+        client.get("/api/v1/browser-push/deliveries", headers=auth(token)),
+        "browser push deliveries",
+    )
+    if result.get("enabled") is not True:
+        return observation
+    deliveries = result.get("deliveries")
+    if not isinstance(deliveries, list):
+        raise ProactiveReadProbeFailure("Browser push delivery response has an unexpected shape.")
+    correlated = []
+    seen: set[str] = set()
+    for item in deliveries:
+        if (
+            not isinstance(item, dict)
+            or not isinstance(item.get("id"), str)
+            or not item["id"]
+            or item["id"] in seen
+            or not isinstance(item.get("notification_id"), str)
+            or type(item.get("attempts")) is not int
+            or item["attempts"] < 0
+        ):
+            raise ProactiveReadProbeFailure("Browser push delivery receipts are malformed or duplicated.")
+        seen.add(item["id"])
+        if item["notification_id"] in notification_ids:
+            correlated.append(item)
+    # This API is capped and claims can be retried or suppressed before transport.
+    # Even an empty response is only an observation, not proof of zero sends.
+    return {
+        **observation,
+        "browser_push_observed_delivery_count": len(correlated),
+        "browser_push_observed_claim_attempt_count": sum(item["attempts"] for item in correlated),
+        "browser_push_observed_provider_accepted_count": sum(
+            item.get("state") == "provider_accepted" for item in correlated
+        ),
     }
 
 
 def prepare(args: argparse.Namespace) -> dict:
     require_guard()
+    require_fresh_path(args.state)
     if args.provider not in ALLOWED_PROVIDERS:
         raise ProactiveReadProbeFailure("Unsupported provider.")
     if args.capability not in ALLOWED_CAPABILITIES:
@@ -519,18 +621,14 @@ def prepare(args: argparse.Namespace) -> dict:
         "baseline": baseline(owned),
         "prepared_at": utcnow_iso(),
     }
-    args.state.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    write_evidence(args.state, state)
     return state
 
 
 def verify(args: argparse.Namespace) -> dict:
     require_guard()
-    try:
-        state = json.loads(args.state.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as error:
-        raise ProactiveReadProbeFailure(
-            f"Could not read proactive read-event state: {type(error).__name__}"
-        ) from None
+    require_fresh_path(args.output)
+    state, _ = read_evidence(args.state, "proactive read-event state")
     if not isinstance(state, dict) or state.get("schema_version") != SCHEMA_VERSION:
         raise ProactiveReadProbeFailure("Proactive read-event state has an unexpected schema.")
 
@@ -595,6 +693,10 @@ def verify(args: argparse.Namespace) -> dict:
                         "Proactive Agent run context did not include any provider snapshot changed by this exercise."
                     )
                 transition["run_context_snapshot_ids"] = context_snapshot_ids
+                push_observation = observe_browser_push(
+                    client, token,
+                    {transition["started_notification_id"], transition["completion_notification_id"]},
+                )
                 evidence = {
                     "schema_version": SCHEMA_VERSION,
                     "evidence_kind": "pa10_proactive_read_event",
@@ -613,8 +715,9 @@ def verify(args: argparse.Namespace) -> dict:
                     "prepared_at": state["prepared_at"],
                     "verified_at": utcnow_iso(),
                     **transition,
+                    **push_observation,
                 }
-                args.output.write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
+                write_evidence(args.output, evidence)
                 return evidence
             except ProactiveReadProbeFailure as error:
                 last_error = error
