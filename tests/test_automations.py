@@ -144,6 +144,9 @@ def test_notification_digest_restart_exact_read_and_owner_isolation(automation_c
     assert read_members[ids[0]]["read_at"] == first["read_at"]
     replay = client.post(route, headers=auth, json={"notification_ids": ids})
     assert replay.json() == result.json()
+    legacy_replay = client.post(f'/api/v1/notifications/{ids[0]}/read', headers=auth)
+    assert legacy_replay.status_code == 200 and legacy_replay.json() == first
+    assert client.post(f'/api/v1/notifications/{ids[0]}/read', headers=bob).status_code == 404
     assert client.get("/api/v1/notification-digests", headers=auth).json()["digests"][0]["unread_count"] == 0
     with automation_container.repository.sessions() as db:
         assert len(db.scalars(select(Notification).where(Notification.owner_id == owner)).all()) == 2
@@ -152,7 +155,7 @@ def test_notification_digest_restart_exact_read_and_owner_isolation(automation_c
         assert db.scalars(select(Automation).where(Automation.owner_id == owner)).all() == []
 
 
-@pytest.mark.parametrize("change", ["expired", "pending", "revised", "dismissed", "opt_out", "delivery_opt_out", "unknown_source", "missing_source"])
+@pytest.mark.parametrize("change", ["expired", "pending", "suppressed", "deferred", "revised", "dismissed", "opt_out", "delivery_opt_out", "unknown_source", "missing_source"])
 def test_notification_digest_rechecks_every_member_atomically(automation_client, automation_container, change):
     client, headers = automation_client
     auth, owner, digest = create_delivered_digest(client, headers, automation_container)
@@ -172,6 +175,10 @@ def test_notification_digest_rechecks_every_member_atomically(automation_client,
                 row.expires_at = utcnow() - timedelta(seconds=1)
             elif change == "pending":
                 row.state = "pending"
+            elif change == "suppressed":
+                row.state = "suppressed"
+            elif change == "deferred":
+                row.visible_at = utcnow() + timedelta(hours=1)
             elif change == "revised":
                 goal = db.scalar(select(PersonalGoal).where(PersonalGoal.owner_id == owner))
                 goal.revision += 1
@@ -195,6 +202,31 @@ def test_notification_digest_rechecks_every_member_atomically(automation_client,
     remaining = client.get("/api/v1/notification-digests", headers=auth).json()["digests"]
     assert sum(item["count"] for item in remaining) < 2
     valid_ids = {member["id"] for item in remaining for member in item["notifications"]}
+    if change in {"opt_out", "delivery_opt_out"}:
+        assert valid_ids == set()
+    elif change == "revised":
+        # The fixture revises one of the owner's two goals.
+        assert len(valid_ids) == 1
+    else:
+        assert valid_ids == {ids[1]}
+    # Ungrouping the inbox cannot bypass the same consent, source, or time fence.
+    legacy = client.get("/api/v1/notifications", headers=auth)
+    assert legacy.status_code == 200
+    legacy_ids = {item["id"] for item in legacy.json()["notifications"]}
+    invalid_ids = set(ids) - valid_ids
+    with automation_container.repository.sessions() as db:
+        before = {value: (db.get(Notification, value).state,
+                          db.get(Notification, value).read_at,
+                          db.get(NotificationOutbox, value).delivered,
+                          db.get(NotificationOutbox, value).lease_until) for value in invalid_ids}
+    statuses = [client.post(f'/api/v1/notifications/{value}/read', headers=auth).status_code
+                for value in invalid_ids]
+    assert (legacy_ids, statuses) == (valid_ids, [404] * len(invalid_ids))
+    with automation_container.repository.sessions() as db:
+        assert {value: (db.get(Notification, value).state,
+                        db.get(Notification, value).read_at,
+                        db.get(NotificationOutbox, value).delivered,
+                        db.get(NotificationOutbox, value).lease_until) for value in invalid_ids} == before
     for item in digest["notifications"]:
         member_response = client.post(f'/api/v1/notification-digests/{item["read_digest_id"]}/read',
                                       headers=auth, json={"notification_ids": [item["id"]]})
@@ -3957,6 +3989,14 @@ def test_notification_time_boundary_rechecked_at_delivery(
         assert outbox.lease_until is None
         assert db.scalar(select(func.count()).select_from(BrowserPushDelivery)) == 0
     assert client.get("/api/v1/notifications", headers=auth).json()["notifications"] == []
+    # A delayed or suppressed occurrence's known ID cannot become a read notice.
+    assert client.post(f"/api/v1/notifications/{notice_id}/read", headers=auth).status_code == 404
+    with automation_container.repository.sessions() as db:
+        row = db.get(Notification, notice_id)
+        outbox = db.get(NotificationOutbox, notice_id)
+        assert row.state == ("suppressed" if change == "expired" else "pending")
+        assert row.read_at is None
+        assert outbox.delivered is (change == "expired") and outbox.lease_until is None
 
 
 @pytest.mark.parametrize("when", ["before_claim", "after_claim"])
