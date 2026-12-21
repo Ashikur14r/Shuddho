@@ -1,5 +1,6 @@
 """EV-01/02: approved, durable, owner-bound development evidence."""
 from concurrent.futures import ThreadPoolExecutor
+import os
 from uuid import uuid4
 
 import pytest
@@ -273,3 +274,66 @@ def test_same_patch_retest_is_replayable_but_cannot_loop_after_restart(sessions)
     evaluated = restarted.checkpoint("alice", eid, cid, 4, "evaluation_pending", "c" * 64)
     assert evaluated["state"] == "evaluation_pending"
     assert evaluated["candidates"][0]["patch_sha256"] == "a" * 64
+
+
+def test_reobserving_the_same_pinned_failure_does_not_reset_candidate_budget(sessions):
+    repo = service(sessions)
+    first = admit(repo, value=signal())
+    for digest in ("a" * 64, "b" * 64):
+        repo.register_candidate("alice", first["id"], str(uuid4()), digest, first["baseline"])
+    latest = repo.get("alice", first["id"])
+    changed_receipt = {**signal(), "observation_sha256": "d" * 64}
+    with pytest.raises(CoworkerError) as error:
+        admit(service(sessions), value=changed_receipt)
+    assert error.value.code == "evolution_failure_already_admitted"
+    assert admit(service(sessions), value=signal()) == latest
+    assert admit(repo, owner="bob", value=changed_receipt)["id"] != first["id"]
+    assert admit(repo, value={**changed_receipt, "source_revision": "e" * 40})["id"] != first["id"]
+
+
+def _concurrent_distinct_receipts(sessions):
+    def submit(index):
+        value = {**signal(), "observation_sha256": f"{index + 1:064x}"}
+        try:
+            return admit(service(sessions), value=value)["id"]
+        except CoworkerError as error:
+            assert error.code == "evolution_failure_already_admitted"
+            return None
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return list(pool.map(submit, range(6)))
+
+
+def test_concurrent_distinct_receipts_for_same_failure_admit_once(sessions):
+    results = _concurrent_distinct_receipts(sessions)
+    assert sum(result is not None for result in results) == 1
+
+
+@pytest.mark.coworker_integration
+@pytest.mark.skipif(not os.getenv("SHUDDHO_TEST_POSTGRES_URL"),
+                    reason="Dedicated PostgreSQL test database required")
+def test_postgres_concurrent_distinct_receipts_for_same_failure_admit_once():
+    """Exercise the actual owner row lock in a disposable development schema."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.schema import CreateSchema, DropSchema
+    from services.coworker.evolution_schema import EvolutionExperiment
+
+    schema = f"evolution_test_{uuid4().hex}"
+    engine = create_engine(os.environ["SHUDDHO_TEST_POSTGRES_URL"],
+                           execution_options={"schema_translate_map": {None: schema}})
+    try:
+        with engine.begin() as conn:
+            conn.execute(CreateSchema(schema))
+        Account.__table__.create(engine)
+        EvolutionExperiment.__table__.create(engine)
+        factory = sessionmaker(engine, expire_on_commit=False)
+        with factory.begin() as db:
+            db.add(Account(id="alice", issuer="test", subject="alice"))
+        assert sum(result is not None for result in _concurrent_distinct_receipts(factory)) == 1
+        with factory() as db:
+            assert db.scalar(select(func.count()).select_from(EvolutionExperiment)) == 1
+    finally:
+        with engine.begin() as conn:
+            conn.execute(DropSchema(schema, cascade=True, if_exists=True))
+        engine.dispose()

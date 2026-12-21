@@ -225,11 +225,29 @@ class EvolutionIntake:
         if not _sha(approved_digest) or not hmac.compare_digest(digest, approved_digest):
             raise _failure("evolution_approval_required", "Exact development evidence approval is required.", 403)
         with self._write() as db:
-            if db.get(Account, owner) is None:
-                raise _failure("not_found", "Development owner not found.", 404)
             dialect = db.get_bind().dialect.name
             if dialect not in {"sqlite", "postgresql"}:
                 raise _failure("evolution_database_unsupported", "Unsupported experiment database.")
+            # Serialize admissions for one owner, including distinct observation
+            # receipts for the same pinned failure. SQLite's BEGIN IMMEDIATE
+            # above provides the equivalent write boundary.
+            if db.scalar(select(Account.id).where(Account.id == owner).with_for_update()) is None:
+                raise _failure("not_found", "Development owner not found.", 404)
+            exact = db.scalar(select(EvolutionExperiment.id).where(
+                EvolutionExperiment.owner_id == owner, EvolutionExperiment.event_digest == digest))
+            if exact is not None:
+                return self._snapshot(self._row(db, owner, exact))
+            # The receipt proves the observation, not a fresh candidate budget.
+            # Keep the first immutable approval and baseline; a later receipt
+            # for the same case and source cannot create a second experiment.
+            stored_evidence = EvolutionExperiment.contract["evidence"]
+            if db.scalar(select(EvolutionExperiment.id).where(
+                EvolutionExperiment.owner_id == owner,
+                *(stored_evidence[key].as_string() == evidence[key]
+                  for key in ("case_id", "source_revision", "source_blob_sha")),
+            ).limit(1)) is not None:
+                raise _failure("evolution_failure_already_admitted",
+                               "This pinned development failure already has an experiment.")
             insert = pg_insert if dialect == "postgresql" else sqlite_insert
             identity = str(uuid4())
             contract = _contract(evidence)

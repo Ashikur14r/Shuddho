@@ -18,9 +18,9 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from services.coworker.automation_schemas import schedule_id
 
 if __package__:
-    from .staging_pa10_scheduled_profile import DAILY_BRIEFING_EVIDENCE_SCHEMA_VERSION, load_json
+    from .staging_pa10_scheduled_profile import DAILY_ARTIFACT_NAMES, DAILY_BRIEFING_EVIDENCE_SCHEMA_VERSION, load_json
 else:
-    from staging_pa10_scheduled_profile import DAILY_BRIEFING_EVIDENCE_SCHEMA_VERSION, load_json
+    from staging_pa10_scheduled_profile import DAILY_ARTIFACT_NAMES, DAILY_BRIEFING_EVIDENCE_SCHEMA_VERSION, load_json
 
 
 class GateFailure(RuntimeError):
@@ -48,6 +48,27 @@ def strings(value: object, field: str) -> list[str]:
     require(all(isinstance(item, str) and bool(item.strip()) for item in value),
             f"{field} entries must be nonblank strings.")
     require(len(value) == len(set(value)), f"{field} contains duplicate ids.")
+    return value
+
+
+def artifact_readback(value: object, label: str) -> dict:
+    require(isinstance(value, dict) and set(value) == {"task_id", "artifacts"},
+            f"{label} has invalid artifact readback.")
+    task_id = value["task_id"]
+    require(isinstance(task_id, str) and bool(re.fullmatch(r"[A-Za-z0-9_-]+", task_id)),
+            f"{label} has invalid artifact readback task identity.")
+    artifacts = value["artifacts"]
+    require(isinstance(artifacts, dict) and set(artifacts) == DAILY_ARTIFACT_NAMES,
+            f"{label} requires exactly one artifact per output.")
+    ids = []
+    for item in artifacts.values():
+        require(isinstance(item, dict) and set(item) == {"id", "sha256", "byte_size"}
+                and isinstance(item["id"], str) and bool(re.fullmatch(r"[A-Za-z0-9_-]+", item["id"]))
+                and isinstance(item["sha256"], str) and bool(re.fullmatch(r"[0-9a-f]{64}", item["sha256"]))
+                and type(item["byte_size"]) is int and 0 < item["byte_size"] <= 16 * 1024 * 1024,
+                f"{label} has invalid artifact identity/hash/size.")
+        ids.append(item["id"])
+    require(len(ids) == len(set(ids)), f"{label} reused artifact identities.")
     return value
 
 
@@ -271,6 +292,26 @@ def verify_two_day(
     require(pins_first == strings(second.get("prior_run_input_version_ids"),
                                   "Day 8 recheck of Day 7 source pins"),
             "Day 7 original source versions changed or were not rechecked on Day 8.")
+    # Existing v4 receipts remain readable, but do not establish artifact custody.
+    # Newly collected receipts add hash-only readback and cannot mix with legacy
+    # receipts to manufacture an immutable prior output.
+    artifact_verified = any(
+        "artifact_readback" in item or "prior_run_artifact_readback" in item
+        for item in (first, second)
+    )
+    if artifact_verified:
+        first_artifacts = artifact_readback(first.get("artifact_readback"), "Day 7")
+        second_artifacts = artifact_readback(second.get("artifact_readback"), "Day 8")
+        prior_artifacts = artifact_readback(second.get("prior_run_artifact_readback"), "Day 8 prior run")
+        require(first_artifacts == prior_artifacts, "Day 7 original artifact identity/bytes changed.")
+        require(first_artifacts["task_id"] != second_artifacts["task_id"],
+                "Both days reused the same task.")
+        require(not ({item["id"] for item in first_artifacts["artifacts"].values()}
+                     & {item["id"] for item in second_artifacts["artifacts"].values()}),
+                "Both days reused artifact identities.")
+        require(first_artifacts["artifacts"]["source-manifest.json"]["sha256"]
+                != second_artifacts["artifacts"]["source-manifest.json"]["sha256"],
+                "Source manifest did not change with the edited document version.")
     # Version vectors are aligned to each day's document order, which may
     # differ. Only one owner-authorized document may change between firings.
     first_versions = dict(zip(docs_first, pins_first))
@@ -398,6 +439,14 @@ def verify_two_day(
                 .astimezone(zone).isoformat() if observation else None
             ),
         },
+        "artifact_readback_verified": artifact_verified,
+        **({"first_artifact_readback": first_artifacts,
+            "second_artifact_readback": second_artifacts} if artifact_verified else {}),
+        "artifact_limitation": (
+            "Source-manifest pins and downloaded hashes do not prove semantic use of the edit; "
+            "an independent human content review is still required."
+            if artifact_verified else "Legacy receipt: no private artifact bytes or hashes were read back."
+        ),
         "operator_case_references": [first["operator_case_reference"],
                                      second["operator_case_reference"],
                                      paused["operator_case_reference"]],
@@ -430,6 +479,20 @@ def write_private_report(path: Path, report: dict) -> None:
         raise
 
 
+def require_separate_report_destination(output: Path, *inputs: Path) -> None:
+    """A replaceable derived report must never replace an original receipt."""
+    for source in inputs:
+        try:
+            # samefile also catches hardlink and symlink aliases; a missing
+            # destination is expected for a new report.
+            aliases_input = output.resolve() == source.resolve() or output.samefile(source)
+        except FileNotFoundError:
+            continue
+        except (OSError, RuntimeError):
+            raise GateFailure("Could not verify private report destination.") from None
+        require(not aliases_input, "Report destination must not replace an input receipt.")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--first", type=Path, required=True)
@@ -438,6 +501,7 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     try:
+        require_separate_report_destination(args.output, args.first, args.second, args.pause)
         report = verify_two_day(load_json(args.first, "first day"),
                                 load_json(args.second, "second day"),
                                 load_json(args.pause, "pause"))

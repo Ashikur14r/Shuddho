@@ -385,6 +385,10 @@ def test_day7_preflight_does_not_invent_post_pause_observation_offset():
 
 @pytest.mark.parametrize("unexpected", [
     None, "occurrence", "run", "notification",
+    "tampered_occurrence", "tampered_run_binding", "tampered_notice_binding",
+    "tampered_due", "tampered_pins", "tampered_time", "tampered_updated_at",
+    "occupied_during_readback", "destination_link_denied", "destination_sync_denied",
+    "destination_claimed_during_probe",
     "policy_timezone", "policy_schedule", "policy_run_profile",
     "policy_output_language", "policy_quiet_hours", "policy_overlap_policy",
     "policy_catchup_window_seconds",
@@ -400,6 +404,31 @@ def test_pause_two_day_verifies_evidence_before_mutating_staging(monkeypatch, tm
     from scripts import staging_pa10_scheduled_profile as probe
 
     first, second, _ = valid_pair()
+    live_first, live_second = deepcopy(first), deepcopy(second)
+    # These mutations remain valid to the offline two-day shape validator:
+    # only independent, owner-scoped API readback can disprove them.
+    if unexpected == "tampered_occurrence":
+        first["occurrence_id"] = "unrelated-occurrence"
+    elif unexpected == "tampered_run_binding":
+        first["run_id"], second["run_id"] = second["run_id"], first["run_id"]
+    elif unexpected == "tampered_notice_binding":
+        first["completion_notification_id"], second["completion_notification_id"] = (
+            second["completion_notification_id"], first["completion_notification_id"]
+        )
+    elif unexpected == "tampered_due":
+        for item, day in ((first, 12), (second, 13)):
+            item["schedule"]["hour"] = 7
+            item["due_at"] = f"2026-11-{day:02d}T01:00:00+00:00"
+            item["prepared_at"] = f"2026-11-{day:02d}T00:30:00+00:00"
+        # Hold the live schedule identity fixed for this test; the actual
+        # occurrence's due timestamp, not the profile, refutes the receipt.
+    elif unexpected == "tampered_time":
+        second["verified_at"] = "2026-11-13T02:00:30+00:00"
+    elif unexpected == "tampered_updated_at":
+        second["run_updated_at"] = "2026-11-13T02:00:30+00:00"
+    elif unexpected == "tampered_pins":
+        second["input_version_ids"] = ["fabricated-version"]
+        second["authorized_source_edit"]["current_version_id"] = "fabricated-version"
     first_path, second_path, state_path = (tmp_path / p for p in ("first.json", "second.json", "state.json"))
     first_path.write_text(json.dumps(first))
     second_path.write_text(json.dumps(second))
@@ -445,6 +474,25 @@ def test_pause_two_day_verifies_evidence_before_mutating_staging(monkeypatch, tm
     monkeypatch.setenv("SHUDDHO_STAGING_TOKEN_A", "test-fake-token")
     monkeypatch.setattr(probe, "utcnow_iso", lambda: "2026-11-13T02:10:00+00:00")
     monkeypatch.setattr(probe, "release_identity", lambda *_args, **_kwargs: deepcopy(RELEASE))
+    live_history = [
+        {
+            "occurrence_id": item["occurrence_id"], "run_id": item["run_id"],
+            "automation_revision": item["occurrence_automation_revision"],
+            "due_at": item["due_at"], "trigger_type": "schedule",
+            "occurrence_state": "accepted", "run_state": "completed",
+            "run_updated_at": item["due_at"].replace("02:00:00", "02:01:00"),
+        }
+        for item in (live_first, live_second)
+    ]
+    live_notices = [
+        {
+            "id": item["completion_notification_id"],
+            "automation_id": item["automation_id"],
+            "occurrence_id": item["occurrence_id"],
+            "kind": "automation_completed",
+        }
+        for item in (live_first, live_second)
+    ]
     monkeypatch.setattr(probe, "load_owned", lambda *_args: {
         "owner_id": "owner-1", "automation": {
             **live_profile,
@@ -455,6 +503,8 @@ def test_pause_two_day_verifies_evidence_before_mutating_staging(monkeypatch, tm
         },
         "daily_scope": {"goal_id": "goal-1", "goal_revision": True if unexpected == "revision_live_goal_bool" else 1,
                         "authorized_document_ids": ["doc-1"], "project_id": "project-1"},
+        "history": deepcopy(live_history),
+        "notifications": deepcopy(live_notices),
     })
 
     class Response:
@@ -497,6 +547,15 @@ def test_pause_two_day_verifies_evidence_before_mutating_staging(monkeypatch, tm
             return Response()
 
         def get(self, path, **kwargs):
+            for item in (live_first, live_second):
+                if path == f'/api/v1/agent-runs/{item["run_id"]}':
+                    if unexpected == "occupied_during_readback":
+                        args.output.write_text("competing private receipt", encoding="utf-8")
+                    return Response({
+                        "id": item["run_id"], "state": "completed",
+                        "document_ids": item["document_ids"],
+                        "input_version_ids": item["input_version_ids"],
+                    })
             if path == "/api/v1/automations/automation-1":
                 return Response()
             if path == "/api/v1/automations/automation-1/history":
@@ -527,6 +586,46 @@ def test_pause_two_day_verifies_evidence_before_mutating_staging(monkeypatch, tm
         return client
 
     monkeypatch.setattr(probe.httpx, "Client", staging_client)
+    if unexpected in {"destination_link_denied", "destination_sync_denied"}:
+        def deny_publication(*_args, **_kwargs):
+            raise PermissionError("synthetic publication failure")
+
+        monkeypatch.setattr(
+            probe.os, "link" if unexpected == "destination_link_denied" else "fsync", deny_publication,
+        )
+        before = set(tmp_path.iterdir())
+        with pytest.raises(probe.ScheduledProfileProbeFailure, match="private operator evidence"):
+            probe.pause_two_day(args)
+        assert client.posts == []
+        assert set(tmp_path.iterdir()) == before
+        return
+    if unexpected == "destination_claimed_during_probe":
+        native_link = probe.os.link
+
+        def competing_link(source, target):
+            args.output.write_text("competing private receipt", encoding="utf-8")
+            native_link(source, target)
+
+        monkeypatch.setattr(probe.os, "link", competing_link)
+        before = set(tmp_path.iterdir())
+        with pytest.raises(probe.ScheduledProfileProbeFailure, match="overwrite"):
+            probe.pause_two_day(args)
+        assert client.posts == []
+        assert args.output.read_text(encoding="utf-8") == "competing private receipt"
+        assert set(tmp_path.iterdir()) == before | {args.output}
+        return
+    if unexpected and unexpected.startswith("tampered_"):
+        with pytest.raises(probe.ScheduledProfileProbeFailure, match="readback"):
+            probe.pause_two_day(args)
+        assert client.posts == []
+        assert not args.output.exists()
+        return
+    if unexpected == "occupied_during_readback":
+        with pytest.raises(probe.ScheduledProfileProbeFailure, match="overwrite"):
+            probe.pause_two_day(args)
+        assert client.posts == []
+        assert args.output.read_text(encoding="utf-8") == "competing private receipt"
+        return
     if unexpected and unexpected.startswith("revision_"):
         with pytest.raises(probe.ScheduledProfileProbeFailure, match="[Rr]evision|schema"):
             probe.pause_two_day(args)
@@ -563,6 +662,7 @@ def test_pause_two_day_verifies_evidence_before_mutating_staging(monkeypatch, tm
         "/api/v1/automations/automation-1/pause", {"expected_revision": 1},
     )]
     assert json.loads(args.output.read_text())["status"] == "paused"
+    assert set(tmp_path.iterdir()) == {first_path, second_path, state_path, args.output}
 
     for field, value, error in (
         ("input_version_ids", ["v1"], "rejected before pause"),
@@ -824,6 +924,17 @@ def test_read_only_paused_opportunity_collector_proves_zero_or_rejects_new_activ
     import os
     import stat
 
+    if not policy_drift:
+        # A read-only observer must also protect the immutable input receipts
+        # from an accidental output alias before making any network requests.
+        for path in paths:
+            original = path.read_bytes()
+            aliased_args = argparse.Namespace(**(vars(args) | {"output": path}))
+            with pytest.raises(check.ScheduledProfileProbeFailure, match="input receipt"):
+                check.collect_paused_opportunity(aliased_args)
+            assert path.read_bytes() == original
+        assert not paths_read
+
     # Exercise the real paused-opportunity collector with the normal 022
     # operator umask: sensitive owner/run/notification evidence must be 0600.
     previous_umask = os.umask(0o022)
@@ -890,8 +1001,11 @@ def test_paused_opportunity_collector_refuses_early_read_before_network(
     monkeypatch.setattr(check.httpx, "Client", lambda **_kw: (_ for _ in ()).throw(
         AssertionError("No network access allowed before the due opportunity")
     ))
-    with pytest.raises(check.ScheduledProfileProbeFailure, match="full catch-up window"):
+    with pytest.raises(check.ScheduledProfileProbeFailure, match="full catch-up window") as error:
         check.collect_paused_opportunity(args)
+    assert "2026-11-14T03:00:00+00:00" in str(error.value)
+    assert "2026-11-14T09:00:00+06:00" in str(error.value)
+    assert "Re-run the same read-only command" in str(error.value)
     assert not args.output.exists()
 
 
@@ -929,6 +1043,18 @@ def test_day7_cli_creates_private_operator_report_with_umask_022(monkeypatch, tm
         os.umask(previous)
     assert stat.S_IMODE(output.stat().st_mode) == 0o600
     assert json.loads(output.read_text(encoding="utf-8"))["owner_id"] == "owner-1"
+
+
+@pytest.mark.parametrize("receipt_name", ["first.json", "second.json", "pause.json"])
+def test_day7_cli_never_replaces_its_input_receipt(monkeypatch, tmp_path, receipt_name):
+    import json
+
+    output = tmp_path / receipt_name
+    receipt = dict(zip(("first.json", "second.json", "pause.json"), valid_pair()))[receipt_name]
+    with pytest.raises(SystemExit) as exc:
+        _run_day7_gate_cli(monkeypatch, tmp_path, output)
+    assert exc.value.code == 1
+    assert json.loads(output.read_text(encoding="utf-8")) == receipt
 
 
 @pytest.mark.skipif(__import__("os").name != "posix", reason="POSIX file mode contract")
@@ -1210,3 +1336,42 @@ def test_day7_gate_preserves_valid_runtime_output_language(language):
     require_prepared_daily_profile(first, second)
     verify_two_day(first, second, paused, require_paused_opportunity=False)
     verify_two_day(first, second, paused)
+
+
+@pytest.mark.parametrize("defect", [None, "legacy_pair", "missing_prior", "tampered_prior",
+                                     "duplicate_task", "duplicate_artifact", "same_manifest"])
+def test_artifact_extension_does_not_claim_proof_from_legacy_or_tampered_receipts(defect):
+    from scripts.staging_pa10_scheduled_profile import DAILY_ARTIFACT_NAMES
+
+    first, second, paused = valid_pair()
+    if defect == "legacy_pair":
+        assert verify_two_day(first, second, paused)["artifact_readback_verified"] is False
+        return
+    for receipt, prefix, digest in ((first, "first", "e"), (second, "second", "f")):
+        receipt["artifact_readback"] = {
+            "task_id": prefix + "-task",
+            "artifacts": {name: {"id": prefix + "-" + str(index), "sha256": digest * 64, "byte_size": 2}
+                          for index, name in enumerate(sorted(DAILY_ARTIFACT_NAMES))},
+        }
+    second["prior_run_artifact_readback"] = deepcopy(first["artifact_readback"])
+    if defect == "missing_prior":
+        del second["prior_run_artifact_readback"]
+    elif defect == "tampered_prior":
+        second["prior_run_artifact_readback"]["artifacts"]["daily-plan.txt"]["sha256"] = "0" * 64
+    elif defect == "duplicate_task":
+        second["artifact_readback"]["task_id"] = first["artifact_readback"]["task_id"]
+    elif defect == "duplicate_artifact":
+        second["artifact_readback"]["artifacts"]["daily-plan.txt"]["id"] = (
+            first["artifact_readback"]["artifacts"]["daily-plan.txt"]["id"]
+        )
+    elif defect == "same_manifest":
+        second["artifact_readback"]["artifacts"]["source-manifest.json"]["sha256"] = (
+            first["artifact_readback"]["artifacts"]["source-manifest.json"]["sha256"]
+        )
+    if defect is None:
+        report = verify_two_day(first, second, paused)
+        assert report["artifact_readback_verified"] is True
+        assert "human content review is still required" in report["artifact_limitation"]
+    else:
+        with pytest.raises(GateFailure, match="artifact|task|manifest"):
+            verify_two_day(first, second, paused)
