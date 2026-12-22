@@ -1,0 +1,182 @@
+name: Competition staging backup and migration
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: BACKUP_ONLY or BACKUP_AND_MIGRATE (existing Supabase staging only)
+        type: choice
+        required: true
+        default: BACKUP_ONLY
+        options: [BACKUP_ONLY, BACKUP_AND_MIGRATE]
+      writers_quiesced:
+        description: Confirm the staging API, workers and other staging writers are stopped for the entire run
+        type: boolean
+        required: true
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: shuddho-competition-staging-backup-migration
+  cancel-in-progress: false
+jobs:
+  source_gate:
+    if: ${{ github.repository == 'rumman52/Shuddho' && github.ref == 'refs/heads/main' && inputs.writers_quiesced }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Require exact main CI
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -m scripts.pa10_source_gate --repository "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" --ci-only
+  ruleset_audit:
+    needs: source_gate
+    if: ${{ needs.source_gate.result == 'success' && github.repository == 'rumman52/Shuddho' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    environment: v01-governance
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/audit-main-ruleset
+        with:
+          client-id: ${{ vars.V01_RULESET_APP_CLIENT_ID }}
+          private-key: ${{ secrets.V01_RULESET_APP_PRIVATE_KEY }}
+  protected_backup:
+    needs: [source_gate, ruleset_audit]
+    if: ${{ needs.source_gate.result == 'success' && needs.ruleset_audit.result == 'success' && github.repository == 'rumman52/Shuddho' && github.ref == 'refs/heads/main' && inputs.writers_quiesced }}
+    runs-on: ubuntu-24.04
+    environment: pa10-staging
+    timeout-minutes: 35
+    env:
+      SHUDDHO_COWORKER_ENV: staging
+      SHUDDHO_AUTH_ISSUER: https://bsmbvjenpvcyfjzwtuax.supabase.co/auth/v1
+      SHUDDHO_AUTH_AUDIENCE: authenticated
+      SHUDDHO_TEMPORAL_TLS: "true"
+      SHUDDHO_TEMPORAL_TASK_QUEUE: shuddho-documents-v1
+      SHUDDHO_COWORKER_STORAGE: s3
+      SHUDDHO_COWORKER_BUCKET: shuddho-coworker-staging
+      SHUDDHO_COWORKER_S3_ENDPOINT: https://bsmbvjenpvcyfjzwtuax.storage.supabase.co/storage/v1/s3
+      AWS_DEFAULT_REGION: us-west-1
+      SHUDDHO_STAGING_ALLOW_OBJECT_ARCHIVE: "true"
+      SHUDDHO_STAGING_ALLOW_BACKUP_RESTORE_EXERCISE: "true"
+      BACKUP_ROOT: ${{ runner.temp }}/shuddho-original-${{ github.run_id }}-${{ github.run_attempt }}
+      COMPETITION_CONFIRM: ${{ inputs.confirm }}
+      COMPETITION_WRITERS_QUIESCED: ${{ inputs.writers_quiesced }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.7.22"
+          enable-cache: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install locked backup tool dependencies
+        run: uv sync --frozen --no-dev --extra coworker
+      - name: Install PostgreSQL 17 client and isolated restore server
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -x /usr/lib/postgresql/17/bin/pg_dump || ! -x /usr/lib/postgresql/17/bin/initdb ]]; then
+            sudo install -d /usr/share/postgresql-common/pgdg
+            sudo curl --fail --silent --show-error -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+            gpg --batch --show-keys --with-colons /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc | awk -F: '$1=="fpr"{print $10}' | grep -Fx 'B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8' >/dev/null
+            printf '%s\n' 'deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main' | sudo tee /etc/apt/sources.list.d/shuddho-pgdg.list >/dev/null
+            sudo apt-get update -qq
+            sudo apt-get install -y postgresql-17 postgresql-client-17
+          fi
+          /usr/lib/postgresql/17/bin/pg_dump --version
+          /usr/lib/postgresql/17/bin/initdb --version
+      - name: Revalidate protected main after staging approval
+        uses: ./.github/actions/audit-main-ruleset
+        with:
+          client-id: ${{ vars.V01_RULESET_APP_CLIENT_ID }}
+          private-key: ${{ secrets.V01_RULESET_APP_PRIVATE_KEY }}
+      - name: Capture verified database restore and zero-object original archive
+        env:
+          SHUDDHO_COWORKER_DATABASE_URL: ${{ secrets.PA10_STAGING_DATABASE_URL }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.PA10_STAGING_S3_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.PA10_STAGING_S3_SECRET_ACCESS_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          for name in SHUDDHO_COWORKER_DATABASE_URL AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY; do
+            if [[ -z "${!name}" ]]; then echo "::error::Missing protected staging secret for $name"; exit 1; fi
+          done
+          mkdir "$BACKUP_ROOT"
+          uv run --no-sync --extra coworker python -m scripts.staging_postgres_backup --pg-bin /usr/lib/postgresql/17/bin --directory "$BACKUP_ROOT/original-db"
+          uv run --no-sync --extra coworker python -m scripts.staging_object_backup archive --directory "$BACKUP_ROOT/original-empty-objects" --allow-empty-baseline
+          uv run --no-sync --extra coworker python -m scripts.staging_backup_restore attest-original \
+            --original-postgres-verification "$BACKUP_ROOT/original-db/verification.json" \
+            --original-postgres-archive "$BACKUP_ROOT/original-db/coworker.dump" \
+            --original-object-archive-directory "$BACKUP_ROOT/original-empty-objects" \
+            --output "$BACKUP_ROOT/original-attestation.json"
+      - name: Encrypt and test the recovery archive
+        env:
+          BACKUP_PASSPHRASE: ${{ secrets.PA10_STAGING_BACKUP_PASSPHRASE }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          tar -C "$BACKUP_ROOT" -cf "$BACKUP_ROOT.tar" original-db original-empty-objects original-attestation.json
+          uv run --no-sync --extra coworker python -m scripts.competition_backup_encryption encrypt "$BACKUP_ROOT.tar" "$BACKUP_ROOT.tar.enc"
+          uv run --no-sync --extra coworker python -m scripts.competition_backup_encryption decrypt "$BACKUP_ROOT.tar.enc" "$BACKUP_ROOT.roundtrip.tar"
+          cmp "$BACKUP_ROOT.tar" "$BACKUP_ROOT.roundtrip.tar"
+          rm -- "$BACKUP_ROOT.roundtrip.tar" "$BACKUP_ROOT.tar"
+      - name: Upload only the encrypted backup
+        id: backup
+        uses: actions/upload-artifact@v4
+        with:
+          name: shuddho-staging-original-encrypted-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.BACKUP_ROOT }}.tar.enc
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+      - name: Read back the stored encrypted backup
+        uses: actions/download-artifact@v4
+        with:
+          name: shuddho-staging-original-encrypted-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.BACKUP_ROOT }}-readback
+      - name: Compare uploaded archive with the original
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmp "$BACKUP_ROOT.tar.enc" "$BACKUP_ROOT-readback/$(basename "$BACKUP_ROOT.tar.enc")"
+          echo "Verified encrypted original backup uploaded. Retain it privately before expiration." >> "$GITHUB_STEP_SUMMARY"
+      - name: Revalidate protected main immediately before migration
+        if: ${{ inputs.confirm == 'BACKUP_AND_MIGRATE' }}
+        uses: ./.github/actions/audit-main-ruleset
+        with:
+          client-id: ${{ vars.V01_RULESET_APP_CLIENT_ID }}
+          private-key: ${{ secrets.V01_RULESET_APP_PRIVATE_KEY }}
+      - name: Apply guarded canonical Alembic upgrade
+        if: ${{ inputs.confirm == 'BACKUP_AND_MIGRATE' }}
+        env:
+          COMPETITION_BACKUP_ARTIFACT_ID: ${{ steps.backup.outputs.artifact-id }}
+          SHUDDHO_COWORKER_DATABASE_URL: ${{ secrets.PA10_STAGING_DATABASE_URL }}
+          PA10_STAGING_MIGRATION_DATABASE_URL: ${{ secrets.PA10_STAGING_MIGRATION_DATABASE_URL }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.PA10_STAGING_S3_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.PA10_STAGING_S3_SECRET_ACCESS_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          uv run --no-sync --extra coworker python -m scripts.competition_staging_migration --backup-root "$BACKUP_ROOT"
+          echo "Staging runtime role verified 0073_worker_runtime_identity. No service deployed." >> "$GITHUB_STEP_SUMMARY"
+      - name: Remove runner-local backup material
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$BACKUP_ROOT" == "$RUNNER_TEMP"/shuddho-original-* ]]
+          rm -rf -- "$BACKUP_ROOT" "$BACKUP_ROOT.tar" "$BACKUP_ROOT.roundtrip.tar" "$BACKUP_ROOT.tar.enc" "$BACKUP_ROOT-readback"
