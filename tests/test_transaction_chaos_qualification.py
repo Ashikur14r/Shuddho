@@ -74,6 +74,36 @@ def test_expired_approval_or_execution_claim_never_calls_provider(container, app
         assert container.actions.repo.get(owner, action["id"])["state"] == "expired"
 
 
+@pytest.mark.parametrize("withdrawal", ["cancel_transaction", "disconnect_provider"])
+def test_approved_transaction_withdrawal_never_dispatches(container, withdrawal):
+    provider, owner, review, action, _link = prepared(container, f"chaos-{withdrawal}")
+    binding = review["review_binding"]
+    action_id = action["id"]
+    approved = container.actions.repo.approve(owner, action_id, action["preview_hash"])
+    assert approved["state"] == "queued"
+
+    if withdrawal == "cancel_transaction":
+        cancelled = container.transactions.transition(
+            owner, binding["transaction_id"], binding["transaction_revision"], "cancelled",
+        )
+        assert cancelled["state"] == "cancelled"
+    else:
+        container.actions.repo.disconnect(owner, action["connection_id"])
+
+    for _ in range(2):
+        asyncio.run(container.actions.execute(action_id))
+        saved = container.actions.repo.get(owner, action_id)
+        assert saved["state"] == "cancelled"
+        assert saved["receipt"] is None
+        surface = container.transactions.sync_external_action(owner, binding["transaction_id"])
+        assert surface["transaction"]["state"] == "cancelled"
+        assert surface["evidence"]["action_state"] == "cancelled"
+        assert surface["evidence"]["receipt"] is None
+        assert not provider.requests
+        assert not provider.sent
+    assert container.actions.repo.claim_execution(action_id) is None
+
+
 def test_replayed_success_never_dispatches_again(container):
     provider, owner, review, action, _link = prepared(container, "chaos-success")
     container.actions.repo.approve(owner, action["id"], action["preview_hash"])
