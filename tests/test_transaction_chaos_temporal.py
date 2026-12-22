@@ -277,7 +277,10 @@ def test_public_duplicate_transaction_creation_race_is_one_owned_identity(transa
         fixture.close()
 
 
-def test_hard_api_loss_after_commit_replays_same_public_transaction(transaction_container, processes, provider):
+@pytest.mark.parametrize("commit_boundary", ["before_commit", "after_commit"])
+def test_hard_api_loss_recovers_one_public_transaction(
+    transaction_container, processes, provider, commit_boundary, record_property,
+):
     import jwt
     from cryptography.hazmat.primitives.asymmetric import rsa
     from services.coworker.auth import Principal
@@ -296,26 +299,59 @@ def test_hard_api_loss_after_commit_replays_same_public_transaction(transaction_
     owner = Principal(claims["iss"], subject, claims["exp"]).account_id
     request_key = "cw02-api-loss-" + uuid4().hex
     payload = create_payload()
-    process, origin = processes.start_api(value.settings, public_jwk, request_key)
+    before_commit = commit_boundary == "before_commit"
+    process, origin = processes.start_api(
+        value.settings, public_jwk, provider.origin, request_key, crash_before_commit=before_commit,
+    )
     with httpx.Client(trust_env=False, timeout=10) as client:
         with pytest.raises(httpx.HTTPError):
             client.post(origin + "/api/v1/transactions", json=payload,
                         headers=auth | {"Idempotency-Key": request_key})
     process.join(10)
-    assert process.exitcode == 87, "Fault must occur after create committed, not at startup"
+    assert process.exitcode == (88 if before_commit else 87), (
+        f"Fault must occur {commit_boundary}, not at startup"
+    )
     saved = value.transactions.list(owner)
-    assert len(saved) == 1 and saved[0]["state"] == "draft"
-    _restart, resumed = processes.start_api(value.settings, public_jwk)
+    assert len(saved) == (0 if before_commit else 1)
+    if saved:
+        assert saved[0]["state"] == "draft"
+    before_counts = provider.counts()
+    assert before_counts == (0, 0, [])
+    _restart, resumed = processes.start_api(value.settings, public_jwk, provider.origin)
     with httpx.Client(trust_env=False, timeout=10) as client:
         replay = client.post(resumed + "/api/v1/transactions", json=payload,
                              headers=auth | {"Idempotency-Key": request_key})
-        assert replay.status_code == 201 and replay.json()["id"] == saved[0]["id"]
-        assert replay.headers["idempotent-replayed"] == "true"
+        assert replay.status_code == 201
+        identity = replay.json()["id"]
+        assert replay.headers["idempotent-replayed"] == ("false" if before_commit else "true")
+        if saved:
+            assert identity == saved[0]["id"]
+        duplicate = client.post(resumed + "/api/v1/transactions", json=payload,
+                                headers=auth | {"Idempotency-Key": request_key})
+        assert duplicate.status_code == 201 and duplicate.json()["id"] == identity
+        assert duplicate.headers["idempotent-replayed"] == "true"
         changed = client.post(resumed + "/api/v1/transactions", json=payload | {"counterparty": "Changed Hotel"},
                               headers=auth | {"Idempotency-Key": request_key})
         assert changed.status_code == 409
-    assert provider.counts() == (0, 0, [])
-    assert len(value.transactions.list(owner)) == 1
+    dispatches, mutations, identities = provider.counts()
+    assert (dispatches, mutations, identities) == (0, 0, [])
+    recovered = value.transactions.list(owner)
+    assert [(row["id"], row["state"]) for row in recovered] == [(identity, "draft")]
+    record_property("transaction_case", json.dumps({
+        "schema_version": 1,
+        "evidence_level": "integration_simulated_provider",
+        "case_id": f"api_crash:{commit_boundary}",
+        "source_revision": value.settings.source_revision,
+        "database": value.repository.sessions.kw["bind"].dialect.name,
+        "transaction_id": identity,
+        "accepted_records_before_recovery": len(saved),
+        "accepted_records_after_recovery": len(recovered),
+        "provider_dispatch_count_before_recovery": before_counts[0],
+        "provider_mutation_count_before_recovery": before_counts[1],
+        "provider_dispatch_count": dispatches,
+        "provider_mutation_count": mutations,
+        "state": recovered[0]["state"],
+    }, sort_keys=True))
 
 
 @pytest.mark.skipif(os.getenv("SHUDDHO_TEMPORAL_TESTS") != "true", reason="Real Temporal test server required")
