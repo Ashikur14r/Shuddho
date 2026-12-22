@@ -31,7 +31,7 @@ SHUDDHO_LLM_MAX_COMPLETION_TOKENS=4096
 SHUDDHO_MAX_AI_TEXT_CHARS=5000
 SHUDDHO_DETECTOR_ENABLED=false
 SHUDDHO_CORRECTOR_ENABLED=false
-SHUDDHO_ALLOWED_ORIGINS=https://shuddho-web-editor.vercel.app
+SHUDDHO_ALLOWED_ORIGINS=https://rukhai.vercel.app,https://shuddho-web-editor.vercel.app
 SHUDDHO_LOG_RAW_TEXT=false
 ```
 
@@ -96,8 +96,37 @@ After changing Render settings, choose **Clear build cache & deploy**, wait for
 standard frontend health URL is `/backend/health`; Vercel forwards it to Render's
 `/health` endpoint.
 
-The canonical public competition demo is
-`https://shuddho-web-editor.vercel.app`; a protected branch preview is not the
-public demo. Remove the stale production dashboard value
+The canonical branded frontend is `https://rukhai.vercel.app`; the historical
+`https://shuddho-web-editor.vercel.app` alias redirects there. A protected
+branch preview is not the public demo. Remove the stale production dashboard value
 `VITE_API_BASE_URL=https://shuddho-api.onrender.com`. Prefer no value; if Vercel
 requires one, use only `VITE_API_BASE_URL=/backend`.
+
+## Full Coworker competition setup
+
+One backend-only DeepSeek configuration is shared by Writing and the existing
+Coworker chat/reply, drafting, planning, and Fly model-assisted code paths. A
+durable automation needs its matched worker to have the same provider settings.
+The model key does not grant auth, GitHub, browser, or transaction permissions.
+Follow [the Coworker foundation](docs/PART_2_COWORKER_FOUNDATION.md) and
+`infra/render.staging.yaml` to qualify the isolated environment first.
+
+- Render API **and** matched worker: secret `DEEPSEEK_API_KEY`, non-secret
+  `DEEPSEEK_MODEL=deepseek-flash` and `SHUDDHO_LLM_PROVIDER=deepseek`.
+  The writing API also needs `SHUDDHO_ENABLE_LLM=true`.
+- Vercel: same-origin `VITE_API_BASE_URL=/backend` and
+  `VITE_COWORKER_API_BASE_URL=/backend` (or omit both to use their production
+  defaults). Supply only the approved identity project's public
+  `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY`. Never use a service
+  role key or model API key in a browser variable.
+- Backend: match the identity issuer and audience, isolated production PostgreSQL,
+  schema check, private object storage, and durable Temporal configuration.
+  Do not attach the public frontend to the staging database or identity.
+- Enable Coworker/conversations/replies and the separately qualified Fly and
+  automation capabilities only after the appropriate review, owner-isolation,
+  worker, and release checks. Missing sign-in configuration must remain
+  fail-closed; never bypass it for a competition.
+- Check the direct API and same-origin rewrite with
+  `node scripts/test-production-api.mjs --via-frontend --inspect-components`.
+  After key entry and explicit inference approval, use the DeepSeek-only smoke
+  in [the operator runbook](docs/API_DEPLOYMENT_READ_ONLY_SMOKE.md).

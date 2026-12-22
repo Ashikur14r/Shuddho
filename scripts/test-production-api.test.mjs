@@ -12,10 +12,10 @@ writeFileSync(preload, [
   'globalThis.fetch = async (url, options = {}) => {',
   ' const method = options.method ?? "GET";',
   ' console.log("SMOKE_REQUEST " + JSON.stringify({url:String(url),method,redirect:options.redirect,body:options.body ?? null}));',
-  ' const route = new URL(url).pathname;',
+  ' const path = new URL(url).pathname; const via = path.startsWith("/backend/"); const route = via ? path.slice(8) : path;',
   ' if (process.env.MOCK_THROW_SECRET === "1") throw new Error("api-key=DO_NOT_ECHO_IN_DIAGNOSTIC");',
   ' const status = process.env.MOCK_FAIL_VERSION === "1" && route === "/version" ? 503 : process.env.MOCK_REDIRECT === "1" && route === "/health" ? 302 : 200;',
-  ' const data = route === "/health" ? {ok:process.env.MOCK_BAD_HEALTH !== "1",service:"shuddho-api",status:"ok",degraded_reasons:[],secret:"DO_NOT_ECHO_API_PAYLOAD",...JSON.parse(process.env.MOCK_HEALTH_OVERRIDES ?? "{}")} : route === "/version" ? {commit:process.env.MOCK_BAD_SHA === "1" ? "unknown" : "a".repeat(40)} : {diagnostics:{llm:{attempted:false}},suggestions:[]};',
+  ' const data = route === "/health" ? {ok:process.env.MOCK_BAD_HEALTH !== "1",service:"shuddho-api",status:"ok",degraded_reasons:[],secret:"DO_NOT_ECHO_API_PAYLOAD",...JSON.parse(process.env.MOCK_HEALTH_OVERRIDES ?? "{}")} : route === "/version" ? {commit:process.env.MOCK_BAD_SHA === "1" ? "unknown" : via && process.env.MOCK_PROXY_MISMATCH === "1" ? "b".repeat(40) : "a".repeat(40)} : route === "/api/llm/debug" ? {provider:process.env.MOCK_WRONG_PROVIDER === "1" ? "gemma" : "deepseek",model:"deepseek-flash",configured:process.env.MOCK_MISSING_KEY !== "1",enabled:true,api_key_present:process.env.MOCK_MISSING_KEY !== "1"} : {diagnostics:{llm:{attempted:false}},suggestions:[],...(JSON.parse(options.body ?? "{}").options?.includeLLM ? {llm_requested:true,llm_attempted:true,llm_used:process.env.MOCK_PROVIDER_FAILURE !== "1",llm_status:process.env.MOCK_PROVIDER_FAILURE === "1" ? "missing_key" : "completed",llm_provider:process.env.MOCK_WRONG_PROVIDER === "1" ? "gemma" : "deepseek",llm_model:"deepseek-flash"} : {})};',
   ' return new Response(JSON.stringify(data),{status,headers:{"content-type":"application/json"}});',
   '};',
 ].join("\n"));
@@ -120,4 +120,63 @@ test("redirect cannot trigger another request",()=>{
 test("live responses and network error details are not printed",()=>{
   const p=run();assert.equal(p.status,0,p.stderr);assert.ok(!p.stdout.includes("DO_NOT_ECHO_API_PAYLOAD"));
   const failed=run([],{MOCK_THROW_SECRET:"1"});assert.notEqual(failed.status,0);assert.ok(!failed.stderr.includes("DO_NOT_ECHO_IN_DIAGNOSTIC"));
+});
+
+test("frontend smoke checks the canonical /backend route against the direct source revision", () => {
+  const p = run(["--via-frontend"]);
+  assert.equal(p.status, 0, p.stderr);
+  assert.deepEqual(p.records.map(x=>[x.method,x.url]), [
+    ["GET","https://shuddho-api.onrender.com/health"],
+    ["GET","https://shuddho-api.onrender.com/version"],
+    ["GET","https://rukhai.vercel.app/backend/health"],
+    ["GET","https://rukhai.vercel.app/backend/version"],
+  ]);
+  assert.equal(JSON.parse(p.stdout.trim().split("\n").at(-1)).frontend_proxy_verified,true);
+});
+test("frontend proxy mismatch blocks synthetic inference before POST", () => {
+  const p = run(["--via-frontend","--allow-synthetic-analysis"],{MOCK_PROXY_MISMATCH:"1"});
+  assert.notEqual(p.status,0);
+  assert.match(p.stderr,/revision mismatch/);
+  assert.equal(p.records.filter(x=>x.method==="POST").length,0);
+});
+test("frontend deterministic smoke sends the synthetic request through the actual proxy", () => {
+  const p = run(["--via-frontend","--allow-synthetic-analysis"]);
+  assert.equal(p.status,0,p.stderr);
+  const posts=p.records.filter(x=>x.method==="POST");
+  assert.equal(posts.length,1);
+  assert.equal(posts[0].url,"https://rukhai.vercel.app/backend/api/check");
+  assert.equal(JSON.parse(posts[0].body).options.includeLLM,false);
+});
+test("staging cannot be compared to the production frontend", () => {
+  const p=run(["--via-frontend"],{SHUDDHO_PRODUCTION_API_URL:"https://shuddho-api-staging.onrender.com"});
+  assert.notEqual(p.status,0); assert.equal(p.records.length,0);
+});
+test("an HTTP 200 local fallback is not a successful provider smoke", () => {
+  const p=run(["--allow-synthetic-analysis","--allow-provider-inference"],{
+    SHUDDHO_PROVIDER_SMOKE_AUTHORIZED:"YES",MOCK_PROVIDER_FAILURE:"1",
+  });
+  assert.notEqual(p.status,0);
+  assert.match(p.stderr,/provider inference did not complete/);
+});
+
+test("DeepSeek-only smoke refuses a wrong provider or missing key before any inference", () => {
+  for (const override of [{MOCK_WRONG_PROVIDER:"1"},{MOCK_MISSING_KEY:"1"}]) {
+    const p=run(["--via-frontend","--allow-synthetic-analysis","--allow-provider-inference","--require-deepseek"],{
+      SHUDDHO_PROVIDER_SMOKE_AUTHORIZED:"YES",...override,
+    });
+    assert.notEqual(p.status,0);
+    assert.match(p.stderr,/DeepSeek is not configured/);
+    assert.ok(p.records.some(x=>x.url==="https://rukhai.vercel.app/backend/api/llm/debug"));
+    assert.equal(p.records.filter(x=>x.method==="POST").length,0);
+  }
+});
+test("DeepSeek-only smoke succeeds through the proxy with an explicit key-ready provider", () => {
+  const p=run(["--via-frontend","--allow-synthetic-analysis","--allow-provider-inference","--require-deepseek"],{
+    SHUDDHO_PROVIDER_SMOKE_AUTHORIZED:"YES",
+  });
+  assert.equal(p.status,0,p.stderr);
+  assert.deepEqual(p.records.filter(x=>x.method==="POST").map(x=>x.url),[
+    "https://rukhai.vercel.app/backend/api/check","https://rukhai.vercel.app/backend/api/check",
+  ]);
+  assert.equal(JSON.parse(p.stdout.trim().split("\n").at(-1)).provider_verified,"deepseek");
 });
