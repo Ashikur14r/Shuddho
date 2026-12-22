@@ -330,13 +330,16 @@ def action_worker(settings, origin, action_id, boundary, entered, release, ready
         sessions.kw["bind"].dispose()
 
 
-def api_worker(settings, public_jwk, listener, drop_after_create_key):
-    """Run the actual API; drop one reply only AFTER its DB commit returns."""
+def api_worker(settings, public_jwk, listener, provider_origin, crash_key, crash_before_commit):
+    """Run the actual API and interrupt a single synthetic create at its commit boundary."""
+    import os
     from fastapi import FastAPI
+    from sqlalchemy import event, select
     import uvicorn
     from services.coworker.api import mount
     from services.coworker.auth import JwtVerifier
     from services.coworker.container import Container
+    from services.coworker.models import Transaction
 
     assert settings.environment == "development"
     preflight = session_factory(settings.database_url)
@@ -345,21 +348,43 @@ def api_worker(settings, public_jwk, listener, drop_after_create_key):
     finally:
         preflight.kw["bind"].dispose()
     container = Container.create(settings)
+    # Route the API child's real Google adapter to the external test observer.
+    # The broker and action service share the same adapter instance.
+    google = container.actions.providers["google"]
+    assert google is container.credentials.provider_for("google")
+    google.transport = LoopbackGoogleTransport(provider_origin)
     container.verifier = JwtVerifier(settings.auth_issuer, settings.auth_audience,
                                     httpx.MockTransport(lambda _request: httpx.Response(
                                         200, json={"keys": [public_jwk]},
                                     )))
     create = container.transactions.create_public
 
-    def commit_then_drop(owner, request, key):
+    def create_at_boundary(owner, request, key):
+        if key != crash_key:
+            return create(owner, request, key)
+        if crash_before_commit:
+            sessions = container.transactions.sessions
+
+            def interrupt_commit(db):
+                db.flush()
+                assert db.scalar(select(Transaction.id).where(
+                    Transaction.owner_id == owner,
+                    Transaction.idempotency_key == key,
+                )) is not None, "The draft must be written inside the uncommitted transaction"
+                os._exit(88)
+
+            event.listen(sessions, "before_commit", interrupt_commit)
+            try:
+                return create(owner, request, key)
+            finally:
+                event.remove(sessions, "before_commit", interrupt_commit)
         result = create(owner, request, key)
-        if key == drop_after_create_key and result[1] is True:
+        if result[1] is True:
             # This is our disposable child, never a provider or shared server.
-            import os
             os._exit(87)
         return result
 
-    container.transactions.create_public = commit_then_drop
+    container.transactions.create_public = create_at_boundary
     app = FastAPI()
     mount(app, container)
     server = uvicorn.Server(uvicorn.Config(app, log_level="critical", access_log=False, lifespan="off"))
@@ -387,14 +412,14 @@ class WorkerProcesses:
         self.controls = []
         self.listeners = []
 
-    def start_api(self, settings, public_jwk, drop_after_create_key=None):
+    def start_api(self, settings, public_jwk, provider_origin, crash_key=None, *, crash_before_commit=False):
         listener = socket.socket()
         listener.bind(("127.0.0.1", 0))
         listener.listen(32)
         self.listeners.append(listener)  # Keep the FD alive through spawn.
         origin = "http://127.0.0.1:" + str(listener.getsockname()[1])
         process = CONTEXT.Process(target=api_worker, args=(
-            settings, public_jwk, listener, drop_after_create_key,
+            settings, public_jwk, listener, provider_origin, crash_key, crash_before_commit,
         ))
         process.start()
         self.processes.append(process)
