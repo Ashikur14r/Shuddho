@@ -66,10 +66,17 @@ jobs:
       AWS_DEFAULT_REGION: us-west-1
       SHUDDHO_STAGING_ALLOW_OBJECT_ARCHIVE: "true"
       SHUDDHO_STAGING_ALLOW_BACKUP_RESTORE_EXERCISE: "true"
-      BACKUP_ROOT: ${{ runner.temp }}/shuddho-original-${{ github.run_id }}-${{ github.run_attempt }}
       COMPETITION_CONFIRM: ${{ inputs.confirm }}
       COMPETITION_WRITERS_QUIESCED: ${{ inputs.writers_quiesced }}
     steps:
+      - name: Establish runner-local backup paths
+        id: backup-location
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/shuddho-original-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          printf 'BACKUP_ROOT=%s\n' "$root" >> "$GITHUB_ENV"
+          printf 'root=%s\n' "$root" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -104,8 +111,8 @@ jobs:
       - name: Capture verified database restore and zero-object original archive
         env:
           SHUDDHO_COWORKER_DATABASE_URL: ${{ secrets.PA10_STAGING_DATABASE_URL }}
-          AWS_ACCESS_KEY_ID: ${{ secrets.PA10_STAGING_S3_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.PA10_STAGING_S3_SECRET_ACCESS_KEY }}
+          AWS_ACCESS_KEY_ID: ${{ (secrets.PA10_STAGING_S3_ACCESS_KEY_ID != '' && secrets.PA10_STAGING_S3_SECRET_ACCESS_KEY != '' && secrets.PA10_STAGING_S3_ACCESS_KEY_ID) || secrets.SHUDDHO_STAGING_S3_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ (secrets.PA10_STAGING_S3_ACCESS_KEY_ID != '' && secrets.PA10_STAGING_S3_SECRET_ACCESS_KEY != '' && secrets.PA10_STAGING_S3_SECRET_ACCESS_KEY) || secrets.SHUDDHO_STAGING_S3_SECRET_ACCESS_KEY }}
         shell: bash
         run: |
           set -euo pipefail
@@ -138,7 +145,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: shuddho-staging-original-encrypted-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ env.BACKUP_ROOT }}.tar.enc
+          path: ${{ steps.backup-location.outputs.root }}.tar.enc
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
@@ -146,7 +153,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: shuddho-staging-original-encrypted-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ env.BACKUP_ROOT }}-readback
+          path: ${{ steps.backup-location.outputs.root }}-readback
       - name: Compare uploaded archive with the original
         shell: bash
         run: |
@@ -165,8 +172,8 @@ jobs:
           COMPETITION_BACKUP_ARTIFACT_ID: ${{ steps.backup.outputs.artifact-id }}
           SHUDDHO_COWORKER_DATABASE_URL: ${{ secrets.PA10_STAGING_DATABASE_URL }}
           PA10_STAGING_MIGRATION_DATABASE_URL: ${{ secrets.PA10_STAGING_MIGRATION_DATABASE_URL }}
-          AWS_ACCESS_KEY_ID: ${{ secrets.PA10_STAGING_S3_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.PA10_STAGING_S3_SECRET_ACCESS_KEY }}
+          AWS_ACCESS_KEY_ID: ${{ (secrets.PA10_STAGING_S3_ACCESS_KEY_ID != '' && secrets.PA10_STAGING_S3_SECRET_ACCESS_KEY != '' && secrets.PA10_STAGING_S3_ACCESS_KEY_ID) || secrets.SHUDDHO_STAGING_S3_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ (secrets.PA10_STAGING_S3_ACCESS_KEY_ID != '' && secrets.PA10_STAGING_S3_SECRET_ACCESS_KEY != '' && secrets.PA10_STAGING_S3_SECRET_ACCESS_KEY) || secrets.SHUDDHO_STAGING_S3_SECRET_ACCESS_KEY }}
         shell: bash
         run: |
           set -euo pipefail
@@ -174,7 +181,7 @@ jobs:
           uv run --no-sync --extra coworker python -m scripts.competition_staging_migration --backup-root "$BACKUP_ROOT"
           echo "Staging runtime role verified 0073_worker_runtime_identity. No service deployed." >> "$GITHUB_STEP_SUMMARY"
       - name: Remove runner-local backup material
-        if: always()
+        if: ${{ always() && steps.backup-location.outcome == 'success' }}
         shell: bash
         run: |
           set -euo pipefail
