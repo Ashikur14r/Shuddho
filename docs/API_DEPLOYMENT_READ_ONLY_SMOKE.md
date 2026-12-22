@@ -60,7 +60,15 @@ degradation reason yields `degraded`; missing, malformed or unknown profiles yie
 node scripts/test-production-api.mjs
 SHUDDHO_PRODUCTION_API_URL=https://shuddho-api-staging.onrender.com node scripts/test-production-api.mjs
 node scripts/test-production-api.mjs --inspect-components
+node scripts/test-production-api.mjs --via-frontend --inspect-components
 ```
+
+`--via-frontend` is production-only. It checks the canonical branded HTTPS origin
+`https://rukhai.vercel.app/backend` as well as Render directly, requires JSON
+liveness and matching full backend revisions, and fails before any synthetic
+request if they differ. Subsequent component checks and explicitly authorized
+synthetic requests go through the same-origin frontend rewrite. It refuses a
+staging/production comparison.
 
 The optional `--inspect-components` adds read-only GET requests to `/health/deep` and
 `/api/llm/debug`. It does not run analysis.
@@ -75,6 +83,18 @@ The optional `--inspect-components` adds read-only GET requests to `/health/deep
 costs and must only be run with the appropriate approval and privacy controls.
 Do not enable either POST mode in routine CI, previews or routine liveness checks.
 No real user content is required. All modes report `release_qualified=false`.
+A provider smoke rejects HTTP-200 local fallback, unusable or cached AI output,
+and unrecognized provider identity. For a DeepSeek-only test, first ensure the
+secret was saved and the reviewed release deployed, then explicitly authorize:
+
+```bash
+SHUDDHO_PROVIDER_SMOKE_AUTHORIZED=YES node scripts/test-production-api.mjs \
+  --via-frontend --allow-synthetic-analysis --allow-provider-inference --require-deepseek
+```
+
+The DeepSeek-only mode checks backend-safe readiness before any synthetic POST;
+it sends at most one provider-requesting POST. Its pass is not a substitute for
+authenticated Coworker, Fly, or scheduled-run qualification.
 
 The Node probe checks that the returned Git commit is a full well-formed SHA but
 does not compare it to an intended deployment revision. Use the pinned Python

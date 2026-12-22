@@ -89,6 +89,7 @@ DEFAULT_ALLOWED_ORIGINS = [
     "http://127.0.0.1:5173",
     "http://localhost:5173",
     "https://shuddho-web-editor.vercel.app",
+    "https://rukhai.vercel.app",
 ]
 # Dynamic Vercel previews are opt-in and project scoped.  Never allow all
 # *.vercel.app origins in production.
