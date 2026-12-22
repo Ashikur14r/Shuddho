@@ -1,0 +1,48 @@
+name: Competition staging Temporal configuration
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: Confirm existing repository Temporal credentials are approved for this staging service only
+        type: choice
+        required: true
+        options: [STAGING_ONLY_SAVE_WITHOUT_DEPLOY]
+permissions:
+  contents: read
+concurrency:
+  group: shuddho-competition-staging-temporal-config
+  cancel-in-progress: false
+jobs:
+  source_gate:
+    if: ${{ github.repository == 'rumman52/Shuddho' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Require exact main CI before protected credentials
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -m scripts.pa10_source_gate --repository "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" --ci-only
+  configure:
+    needs: source_gate
+    if: ${{ needs.source_gate.result == 'success' && github.repository == 'rumman52/Shuddho' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    environment: pa10-staging
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Save only approved existing staging Temporal credentials
+        env:
+          TEMPORAL_CONFIG_CONFIRM: ${{ inputs.confirm }}
+          RENDER_API_KEY: ${{ secrets.PA10_RENDER_API_KEY || secrets.RENDER_API_KEY }}
+          SHUDDHO_TEMPORAL_ADDRESS: ${{ secrets.SHUDDHO_TEMPORAL_ADDRESS }}
+          SHUDDHO_TEMPORAL_NAMESPACE: ${{ secrets.SHUDDHO_TEMPORAL_NAMESPACE }}
+          SHUDDHO_TEMPORAL_API_KEY: ${{ secrets.SHUDDHO_TEMPORAL_API_KEY }}
+        run: python3 -m scripts.competition_staging_temporal_config
