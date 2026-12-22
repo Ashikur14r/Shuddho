@@ -53,3 +53,17 @@ class BackupTests(unittest.TestCase):
             data=bytearray(enc.read_bytes()); data[-1]^=1; enc.write_bytes(data)
             with self.assertRaises(ArchiveError): decrypt(enc,p/"bad",secret)
             self.assertFalse((p/"bad").exists())
+
+    def test_workflow_runner_location_is_step_scoped(self):
+        # GitHub Actions rejects runner context in jobs.<id>.env before any job starts.
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/competition-staging-backup-migrate.yml").read_text()
+        protected = workflow.split("  protected_backup:\n", 1)[1]
+        job_config, steps = protected.split("    steps:\n", 1)
+        self.assertNotIn("runner.", job_config)
+        self.assertNotIn("BACKUP_ROOT:", job_config)
+        self.assertIn("id: backup-location", steps)
+        self.assertIn('"$GITHUB_ENV"', steps)
+        self.assertIn('"$GITHUB_OUTPUT"', steps)
+        self.assertIn("${{ steps.backup-location.outputs.root }}.tar.enc", steps)
+        self.assertIn("${{ steps.backup-location.outputs.root }}-readback", steps)
+        self.assertIn("always() && steps.backup-location.outcome == 'success'", steps)
