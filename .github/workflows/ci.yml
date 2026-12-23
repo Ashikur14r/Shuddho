@@ -586,6 +586,27 @@ jobs:
           uv run --extra coworker pytest tests/test_agent_v3_decision_recovery.py tests/test_agent_v3_terminal_finality.py -q -rs --junitxml=/tmp/v3-decision-recovery.xml
           uv run python -m scripts.mandatory_test_gate /tmp/v3-decision-recovery.xml --required-module tests.test_agent_v3_decision_recovery
           uv run python -m scripts.mandatory_test_gate /tmp/v3-decision-recovery.xml --required-module tests.test_agent_v3_terminal_finality
+      - name: Require Evolution and staging owner-binding coverage
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/evolution-owner-binding-required.xml"
+          test ! -e "$report"
+          uv run --frozen --extra coworker pytest \
+            tests/test_evolution_weekly_readback.py \
+            tests/test_evolution_recovery.py \
+            tests/test_evolution_workflow.py \
+            tests/test_staging_operator_owner_binding.py \
+            -q -rs --junitxml="$report"
+          uv run --frozen --extra coworker python -m scripts.mandatory_test_gate "$report" --required-module tests.test_evolution_weekly_readback
+          uv run --frozen --extra coworker python -m scripts.mandatory_test_gate "$report" --required-module tests.test_evolution_recovery
+          uv run --frozen --extra coworker python -m scripts.mandatory_test_gate "$report" --required-module tests.test_evolution_workflow
+          uv run --frozen --extra coworker python -m scripts.mandatory_test_gate "$report" --required-module tests.test_staging_operator_owner_binding
+      - name: Keep Evolution and staging owner-binding evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: evolution-owner-binding-required
+          path: ${{ runner.temp }}/evolution-owner-binding-required.xml
       - name: Qualify PostgreSQL transaction fault boundaries without skips
         run: |
           uv run --extra coworker pytest tests/test_transaction_chaos_postgres.py -q -rs --junitxml=/tmp/transaction-postgres.xml
