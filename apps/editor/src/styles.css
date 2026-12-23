@@ -23,7 +23,7 @@ body { margin: 0; overflow: hidden; background: var(--rukh-bg); color: var(--ruk
 .rukh-editor-brand small { margin-top: 2px; color: var(--rukh-muted); font-size: 10px; }
 .rukh-editor-top-actions { display: flex; align-items: center; gap: 12px; }
 .rukh-opened-file { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--rukh-muted); font-size: 10px; }
-.rukh-handoff-button { padding: 9px 13px; border-radius: 9px; background: var(--rukh-accent); color: #fff; font-size: 11px; font-weight: 650; cursor: pointer; }
+.rukh-handoff-button { padding: 9px 13px; border-radius: 9px; background: var(--rukh-accent); color: var(--rukh-on-accent, #fff); font-size: 11px; font-weight: 650; cursor: pointer; }
 .rukh-handoff-button:hover:not(:disabled) { background: var(--rukh-accent-hover); }
 .rukh-handoff-button:disabled { opacity: .6; cursor: wait; }
 .rukh-coworker-link { color: var(--rukh-muted); font-size: 11px; font-weight: 650; text-decoration: none; }
@@ -56,7 +56,7 @@ body { margin: 0; overflow: hidden; background: var(--rukh-bg); color: var(--ruk
 .rukh-library-empty p, .rukh-library-muted, .rukh-library-footnote { color: var(--rukh-muted); font-size: 10px; line-height: 1.7; }
 .rukh-library-empty a { color: var(--rukh-accent); font-size: 10px; font-weight: 700; text-decoration: none; }
 .rukh-library-error, .rukh-library-notice { padding: 10px; border-radius: 8px; font-size: 10px; line-height: 1.6; }
-.rukh-library-error { background: #fff0f0; color: #9f303e; }
+.rukh-library-error { background: var(--rukh-danger-soft, #fff0f0); color: var(--rukh-danger, #b33d45); }
 .rukh-library-notice { background: var(--rukh-accent-soft); color: var(--rukh-accent); }
 .rukh-library-footnote { margin-top: 18px; padding-top: 12px; border-top: 1px solid var(--rukh-border); }
 @media (max-width: 1100px) {
@@ -231,7 +231,7 @@ body { margin: 0; overflow: hidden; background: var(--rukh-bg); color: var(--ruk
 }
 [data-rukh-theme="dark"] .rukh-editor-canvas .review-toggle { border-color: var(--rukh-border); background: var(--rukh-surface); color: var(--rukh-text); }
 [data-rukh-theme="dark"] .rukh-library-notice { background: var(--rukh-accent-soft); color: var(--rukh-accent); }
-[data-rukh-theme="dark"] .rukh-handoff-button { color: var(--rukh-bg); }
+[data-rukh-theme="dark"] .rukh-handoff-button { color: var(--rukh-on-accent, #102018); }
 
 @media (max-width: 900px) {
   .rukh-editor-topbar { min-height: 58px; height: auto; flex-wrap: wrap; gap: 8px; padding: 9px 12px; }
@@ -292,15 +292,20 @@ body { margin: 0; overflow: hidden; background: var(--rukh-bg); color: var(--ruk
   align-items: center;
   justify-content: center;
   min-height: 38px;
-  border: 1px solid #245A43;
+  border: 1px solid var(--rukh-accent);
   border-radius: 999px;
-  background: #245A43;
-  color: #FFFFFF;
+  background: var(--rukh-accent);
+  color: var(--rukh-on-accent, #fff);
   padding: 8px 13px;
   font: inherit;
   font-size: 12px;
   font-weight: 650;
   cursor: pointer;
+}
+
+.rukh-save-workspace-button:hover:not(:disabled) {
+  border-color: var(--rukh-accent-hover);
+  background: var(--rukh-accent-hover);
 }
 
 .rukh-save-workspace-button:disabled {
@@ -311,7 +316,7 @@ body { margin: 0; overflow: hidden; background: var(--rukh-bg); color: var(--ruk
 .rukh-editor-save-status {
   max-width: 180px;
   overflow: hidden;
-  color: #687064;
+  color: var(--rukh-muted);
   font-size: 11px;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -319,7 +324,7 @@ body { margin: 0; overflow: hidden; background: var(--rukh-bg); color: var(--ruk
 
 .rukh-editor-save-error {
   max-width: 230px;
-  color: #A33B31;
+  color: var(--rukh-danger, #b33d45);
   font-size: 11px;
   line-height: 1.35;
 }
@@ -717,7 +722,7 @@ body { margin: 0; overflow: hidden; background: var(--rukh-bg); color: var(--ruk
   letter-spacing: 0;
 }
 .rukh-editor-canvas .editor-textarea { caret-color: var(--rukh-text); }
-.rukh-editor-canvas .editor-textarea::placeholder { color: var(--rukh-muted); opacity: .72; }
+.rukh-editor-canvas .editor-textarea::placeholder { color: var(--rukh-muted); opacity: .85; }
 .rukh-editor-canvas .inline-issue { text-decoration-thickness: 1.7px; text-underline-offset: 5px; }
 .rukh-editor-canvas .inline-issue.spelling { text-decoration-color: var(--writing-spelling); }
 .rukh-editor-canvas .inline-issue.grammar { text-decoration-color: var(--writing-grammar); }
@@ -1189,7 +1194,7 @@ body { margin: 0; overflow: hidden; background: var(--rukh-bg); color: var(--ruk
 .rukh-document-button--primary {
   border-color: var(--rukh-accent);
   background: var(--rukh-accent);
-  color: #FFFFFF;
+  color: var(--rukh-on-accent, #FFFFFF);
 }
 .rukh-document-button--primary:hover:not(:disabled) { background: var(--rukh-accent-hover); border-color: var(--rukh-accent-hover); }
 .rukh-document-button--secondary {

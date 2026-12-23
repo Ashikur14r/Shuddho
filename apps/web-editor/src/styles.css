@@ -115,7 +115,7 @@ summary:focus-visible {
 }
 .button-primary {
   background: var(--primary);
-  color: white;
+  color: var(--rukh-on-accent, #fff);
 }
 .button-primary:hover:not(:disabled) {
   background: var(--primary-hover);
@@ -126,7 +126,7 @@ summary:focus-visible {
 }
 .button-secondary,
 .ghost-button {
-  background: #fff;
+  background: var(--rukh-surface, #fff);
   border: 1px solid var(--border);
   color: var(--text);
 }
@@ -151,19 +151,19 @@ summary:focus-visible {
   font-weight: 750;
 }
 .runtime-chip--ok {
-  color: #166534;
-  background: #f0fdf4;
-  border-color: #bbf7d0;
+  color: var(--rukh-success, #166534);
+  background: var(--rukh-success-soft, #f0fdf4);
+  border-color: color-mix(in srgb, var(--rukh-success, #166534) 35%, transparent);
 }
 .runtime-chip--warn {
-  color: #92400e;
-  background: #fffbeb;
-  border-color: #fde68a;
+  color: var(--rukh-warning, #92400e);
+  background: var(--rukh-warning-soft, #fffbeb);
+  border-color: color-mix(in srgb, var(--rukh-warning, #92400e) 35%, transparent);
 }
 .runtime-chip--error {
-  color: #991b1b;
-  background: #fef2f2;
-  border-color: #fecaca;
+  color: var(--rukh-danger, #991b1b);
+  background: var(--rukh-danger-soft, #fef2f2);
+  border-color: color-mix(in srgb, var(--rukh-danger, #991b1b) 35%, transparent);
 }
 .runtime-chip--info {
   color: var(--rukh-accent);
@@ -176,8 +176,8 @@ summary:focus-visible {
   gap: 12px;
   padding: 10px clamp(16px, 3vw, 40px);
   border-bottom: 1px solid var(--border);
-  background: #fffbeb;
-  color: #6b4e16;
+  background: var(--rukh-warning-soft, #fffbeb);
+  color: var(--rukh-warning, #6b4e16);
 }
 .workspace {
   width: min(1440px, 100%);
@@ -216,7 +216,7 @@ summary:focus-visible {
 .context-item select {
   width: auto;
   min-width: 130px;
-  background: #fff;
+  background: var(--rukh-surface, #fff);
   border: 1px solid var(--border);
   border-radius: 999px;
   padding: 10px 34px 10px 14px;
@@ -224,7 +224,7 @@ summary:focus-visible {
 }
 .review-toggle {
   display: none;
-  background: #fff;
+  background: var(--rukh-surface, #fff);
   border: 1px solid var(--border);
   color: var(--primary);
 }
@@ -270,7 +270,7 @@ summary:focus-visible {
   overflow: hidden;
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
-  background: #fff;
+  background: var(--rukh-surface, #fff);
 }
 .editor-highlight-layer,
 .editor-textarea {
@@ -334,7 +334,7 @@ summary:focus-visible {
   padding: 14px;
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
-  background: #fff;
+  background: var(--rukh-surface, #fff);
   box-shadow: var(--shadow-md);
   font-family: var(--rukh-font-ui, system-ui, sans-serif);
   font-size: 0.9rem;
@@ -432,7 +432,7 @@ summary:focus-visible {
   font-size: 0.84rem;
 }
 .review-tab--active {
-  background: #fff;
+  background: var(--rukh-surface, #fff);
   color: var(--text);
   box-shadow: var(--shadow-sm);
 }
@@ -453,7 +453,7 @@ summary:focus-visible {
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   padding: 14px;
-  background: #fff;
+  background: var(--rukh-surface, #fff);
 }
 .suggestion-card__eyebrow,
 .suggestion-card__label {
@@ -504,7 +504,7 @@ summary:focus-visible {
   width: min(440px, 100%);
   height: 100%;
   overflow: auto;
-  background: #fff;
+  background: var(--rukh-surface, #fff);
   padding: 22px;
   display: grid;
   align-content: start;
@@ -524,7 +524,7 @@ textarea {
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   padding: 11px 12px;
-  background: #fff;
+  background: var(--rukh-surface, #fff);
   color: var(--text);
 }
 .checkbox-row {
@@ -544,7 +544,7 @@ textarea {
   max-height: 280px;
   overflow: auto;
   background: #111827;
-  color: var(--rukh-border);
+  color: #D7DDE5;
   padding: 12px;
   border-radius: 10px;
   font-size: 0.78rem;
@@ -726,7 +726,7 @@ textarea {
   text-align: left;
   border-radius: var(--radius-md);
   border: 1px solid var(--border);
-  background: #fff;
+  background: var(--rukh-surface, #fff);
   color: var(--text);
   padding: 12px;
   display: grid;

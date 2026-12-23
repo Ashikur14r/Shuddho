@@ -64,3 +64,22 @@ test("Writing Assistant desktop documents and editor views share one explicit ca
   assert.match(css, /\.rukh-editor-app:has\(\.rukh-editor-library\)\s+\.rukh-editor-canvas\s*\{[^}]*grid-area:\s*canvas/s);
   assert.match(css, /\.rukh-document-dashboard\s*\{[^}]*grid-area:\s*canvas/s);
 });
+
+test("Writing Assistant dark theme keeps accent and secondary controls readable", async () => {
+  const tokens = await readFile(join(cwd, "../../packages/design-system/src/tokens.css"), "utf8");
+  const editorCss = await readFile(join(cwd, "../editor/src/styles.css"), "utf8");
+  const writingCss = await readFile(join(cwd, "src/styles.css"), "utf8");
+  const approvedCss = await readFile(join(cwd, "src/coworker/approved-design.css"), "utf8");
+
+  assert.match(tokens, /--rukh-on-accent:\s*#ffffff/i);
+  assert.match(tokens, /\[data-rukh-theme="dark"\][\s\S]*?--rukh-on-accent:\s*#102018/i);
+  assert.match(writingCss, /\.button-primary\s*\{[^}]*background:\s*var\(--primary\)[^}]*color:\s*var\(--rukh-on-accent/s);
+  assert.doesNotMatch(writingCss, /\.button-primary\s*\{[^}]*color:\s*white/s);
+  assert.match(writingCss, /\.button-secondary,\s*\.ghost-button\s*\{[^}]*background:\s*var\(--rukh-surface/s);
+  assert.match(writingCss, /\.settings-drawer\s*\{[^}]*background:\s*var\(--rukh-surface/s);
+  assert.match(writingCss, /\.correction-popover\s*\{[^}]*background:\s*var\(--rukh-surface/s);
+  assert.match(editorCss, /\.rukh-document-button--primary\s*\{[^}]*color:\s*var\(--rukh-on-accent/s);
+  assert.match(editorCss, /\.rukh-save-workspace-button\s*\{[^}]*color:\s*var\(--rukh-on-accent/s);
+  assert.match(editorCss, /\.rukh-handoff-button\s*\{[^}]*color:\s*var\(--rukh-on-accent/s);
+  assert.match(approvedCss, /\.rukh-project-entry-primary\s*\{[^}]*color:\s*var\(--rukh-on-accent/s);
+});
